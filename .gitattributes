@@ -26,3 +26,5 @@
 *.png binary
 *.xlsx binary
 *.npz filter=lfs diff=lfs merge=lfs -text
+res/glove_sparse_6B_1024d.pt filter=lfs diff=lfs merge=lfs -text
+data/glove_sparse_6B_1024d.txt filter=lfs diff=lfs merge=lfs -text
