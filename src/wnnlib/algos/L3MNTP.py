@@ -8,42 +8,77 @@ from wnnlib.utils.BitUtils import BitUtils
 
 
 class L3MNTP:
-    """
-    This class implements a continuous learning (CL), next token prediction (NTP) for streamed sequences of tokens
-    using a non-parametric Bayesian procedure to build a suitable model of the underlying stochastic process emitting
-    the tokens.
+    """Predict the next word in a token stream and learn from each observation.
 
-    Call initialize() with a binary embedding file or a loaded SBWE instance,
-    then pass one vocabulary token at a time to handle(). For the bundled
-    GloVe vectors use az=51 and dz=1024. Set cz to the desired memory capacity.
+    Call initialize() once, then call handle() with one token at a time in
+    reading order. Each call predicts the incoming token from prior context,
+    scores it, and updates the model. Call predict() after the last token
+    when you want a forecast for the next, still unseen token.
+
+    The three VGRAM layers have distinct roles. Layer 0 maps sparse binary
+    word embeddings (SBWE) to memory slots. Layer 1 uses the previous word
+    vector and state belief to predict a hidden state. Layer 2 maps that
+    state belief to a distribution over word slots. Both distributions are
+    sampled from Dirichlet priors updated with learned counts.
+
+    The vocabulary can exceed the number of slots. Similar vectors can share
+    a slot, and a full layer 0 can reuse a slot for a new word. For stable
+    word probabilities, register distinct codes with encode() before scoring
+    and restrict the stream to those representatives.
+
+    Attributes:
+        codec (SBWE): Vocabulary used for token lookup after initialization.
+        n_1 (int): Number of tokens processed by handle() since initialization.
+        z_n (numpy.ndarray): Most recent Boolean word vector, initially zeros.
+        k_n (int or None): Most recent observed slot, initially None.
+        pis_n_1_n (numpy.ndarray): Latest sampled state probabilities, length cs.
+        piz_n_1_n (numpy.ndarray): Latest sampled slot probabilities, length cz.
+            Read these immediately after predict() or handle().
+
+    Example:
+        Use the bundled GloVe vectors from a repository checkout::
+
+            model = L3MNTP(cs=32, ps=4, alphas=1.0, az=51, bz=4,
+                           cz=128, dz=1024, pz=4, alphaz=1.0)
+            model.initialize()
+            for token in ["the", "world", "is"]:
+                flag, score, guess, predicted, observed, state = model.handle(token)
+                print(token, guess, model.piz_n_1_n[observed])
+
+            pattern, slot, probability, _, _ = model.predict()
+            print(model.decode(pattern), probability)
     """
 
     def __init__(self, cs, ps, alphas,
                  az, bz, cz, dz, pz, alphaz,
                  test=1, delta=0, tau=0.75,
                  learning_rate=1, sub_seq_len=4):
-        """
-        Initialize the LLM-NTP predictor using the nine hyperparameters.
+        """Configure the predictor. Call initialize() to allocate its layers.
 
-        Parameters:
-            cs (int): Maximum number of distinct hidden state vectors (symbols) in $ \\boldsymbol{\\Omega}_{s} $.
-            ps (int): Maximum number of equiprobable hypothesis in the belief $ {\\bf b}_{n|n-1} $, $ \\forall n > 0 $.
-            alphas (float): Pseudo-count parameter for the prior Dirichlet distribution
-                            $ Dir(c_{s}; \\boldsymbol{\\alpha}_{0}) $.
-            az (int): Number of activated bits of the sparsely encoded observations.
-            bz (int): Minimum distance between sparsely encoded observations.
-            cz (int): Maximum number of distinct encoded observations (symbols) in $ \\boldsymbol{\\Omega}_{z} $.
-            dz (int): Total number of bits of the sparsely encoded observations.
-            pz (int): Maximum number of equiprobable hypothesis in the belief $ \\tilde{\\bf b}_{n|n-1} $,
-                      $ \\forall n > 0 $.
-            alphaz (float): Pseudo-count parameter for the prior Dirichlet distribution
-                            $ Dir(c_{z}; \\tilde\\boldsymbol{\\alpha}_{0}) $.
-            test (int): Check if the observation mismatches the predicted observation (AD test 1) or all
-                        predicted symbols (AD test 2).
-            delta (int): Maximum Hamming distance between the predicted observation and the actual observation (test 1).
-            tau (float): Anomaly score threshold (test 2).
-            learning_rate (int): Pseudo-counts learning rate (use this parameter to boost the pseudo-counts updating).
-            sub_seq_len (int): Length of the sub-sequences employed to build the hidden state symbols.
+        Args:
+            cs (int): Number of hidden state categories. Must exceed ps.
+            ps (int): Positive scale for rounding sampled state probabilities
+                into counts. The resulting belief vector has cs + ps bits.
+            alphas (float): Positive initial pseudo-count for each state.
+            az (int): Required active bits per word vector, at most dz.
+                Layer 0 recalls patterns within az // 4 Hamming distance.
+            bz (int): Layer 0 learning distance threshold, from 1 to az // 4.
+                Also contributes to the layer 1 distance threshold.
+            cz (int): Number of word slots and layer 2 outputs. Must exceed pz.
+            dz (int): Width of each binary embedding in bits.
+            pz (int): Positive rounding scale for the slot belief. Prediction
+                uses the sampled probabilities directly, before rounding.
+            alphaz (float): Positive initial pseudo-count for each word slot.
+            test (int): Legacy selector accepting 1 or 2. Both use tau.
+            delta (int): Nonnegative legacy value retained for compatibility.
+                It has no effect on scoring.
+            tau (float): Anomaly threshold in [0, 1]. Defaults to 0.75.
+            learning_rate (int): Positive increment for learned pseudo-counts.
+            sub_seq_len (int): Number of recent slot indices used to identify
+                a hidden state. Must exceed one.
+
+        Raises:
+            AssertionError: A parameter violates the constraints above.
         """
 
         # ----------------------------------------------------------------------
@@ -70,10 +105,10 @@ class L3MNTP:
         # Check the test type
         assert test == 1 or test == 2
 
-        # Check the AD threshold for test 1
+        # Validate the legacy distance parameter
         assert delta >= 0
 
-        # Check the AD threshold for test 2
+        # Check the score threshold
         assert 1 >= tau >= 0
 
         # Check the learning rate
@@ -124,9 +159,7 @@ class L3MNTP:
         self.n_1 = None
 
     def __del__(self):
-        """
-        Delete method. The garbage collector will hopefully work here.
-        """
+        """Release references to the vocabulary, network layers and stream state."""
 
         # Clean up parameters
         self.cs = None
@@ -169,15 +202,25 @@ class L3MNTP:
         # print(gc.get_stats())
 
     def encode(self, y_n_1):
-        """Return a token's Boolean SBWE vector and its layer-0 memory index.
+        """Look up one token and register its pattern in layer 0.
 
-        Exact matches take precedence over lowercase matches. Nearby codes
-        share the first token learned for their memory slot.
+        Args:
+            y_n_1 (str): A vocabulary token. Lookup tries the original spelling
+                first and then the lowercase spelling.
+
+        Returns:
+            tuple: The Boolean vector of shape (dz,) and its integer slot.
+                A nearby pattern can reuse an existing slot. A new pattern can
+                evict a stored pattern when all slots are occupied.
+
+        This updates layer 0 without advancing the stream or training the
+        other layers. Lookup errors are the same as for handle().
         """
         pattern = self._lookup(y_n_1)
         return pattern, self._remember(y_n_1, pattern)
 
     def _lookup(self, y_n_1):
+        """Validate one token and return its sparse binary code without changing memory."""
         if self.codec is None:
             raise RuntimeError("Call initialize() before encoding tokens.")
         if not isinstance(y_n_1, str):
@@ -191,6 +234,7 @@ class L3MNTP:
         return vector.astype(bool)
 
     def _remember(self, y_n_1, pattern):
+        """Recall or allocate a slot, recording its representative on insertion."""
         _, _, index = self.wnn_layer0.recall(pattern)
         if index is None:
             index = self.wnn_layer0.learn(pattern, self.z_counter)
@@ -199,7 +243,18 @@ class L3MNTP:
         return index
 
     def decode(self, z_n_1_n):
-        """Return the representative token for a recalled pattern, or None."""
+        """Find the closest learned word within the layer 0 recall radius.
+
+        Args:
+            z_n_1_n (array-like or None): A binary vector of length dz or
+                the missing pattern returned for an unused prediction slot.
+
+        Returns:
+            str or None: The representative word of the nearest stored pattern
+                within az // 4 differing bits, or None if no pattern qualifies.
+                Ties can resolve randomly. For exact lookup across the full
+                vocabulary, use codec.decode() with a binary vector.
+        """
         if z_n_1_n is None:
             return None
         distance, index = self.wnn_layer0.find_closest_pattern(z_n_1_n)
@@ -208,11 +263,21 @@ class L3MNTP:
         return None
 
     def initialize(self, embeddings=None):
-        """Reset the predictor using a loaded SBWE instance or a vector file.
+        """Start a new stream with empty VGRAM layers and a zero word vector.
 
-        With no argument, load data/glove_sparse_6B_1024d.txt from the
-        repository. The vocabulary must contain binary vectors of width dz
-        with az active bits. A zero context precedes the first token.
+        Calling this again discards learned patterns, slot assignments and
+        sequence history. Loading the vocabulary leaves all word slots empty.
+
+        Args:
+            embeddings (SBWE or str or Path, optional): A loaded codec to
+                reuse by reference, or a UTF-8 file containing one token and
+                dz whitespace-separated bits per row. Defaults to the repository
+                file data/glove_sparse_6B_1024d.txt (dz=1024, az=51).
+
+        Raises:
+            OSError: The embedding file cannot be read.
+            ValueError: The file is malformed, the vocabulary is empty, or its
+                width differs from dz. Active bits are checked at token lookup.
         """
         if isinstance(embeddings, SBWE):
             codec = embeddings
@@ -231,7 +296,7 @@ class L3MNTP:
         # ----------------------------------------------------------------------
         # Initialize layer 0: a single-node layer to store up to $ c_{z} $ distinct
         # symbols (encoded observations with $ d_{z} $ bits) at least $ b_{z} $ bits
-        # apart from each other. The default output value must be zero.
+        # apart from each other. A recall miss returns None.
         # ----------------------------------------------------------------------
         self.wnn_layer0 = VGRAMNode.VGRAMNode(pattern_length=self.dz,
                                               min_mem_size=self.cz - 1, max_mem_size=self.cz,
@@ -279,15 +344,18 @@ class L3MNTP:
         self.bs_n_n_1 = np.copy(bs_0_0_1)
 
     def predict(self):
-        """
-        Predict the next encoded observation.
+        """Sample the next state and word slot from the current context.
 
         Returns:
-            (bool[]): Predicted encoded observation vector $ \\hat{\bf z}_{n+1|n} = \\boldsymbol{\\mu}^{(\\hat{k})} $.
-            (int): Index of the predicted observation symbol.
-            (float): Probability of the predicted observation symbol $ {\\tilde{\\mu}}^{(\\hat{k})}_{n+1|n} $.
-            (int): Index of the predicted state symbol.
-            (float): Probability of the predicted state symbol $ {\\mu}^{(\\hat{j})}_{n+1|n} $.
+            tuple: (pattern, slot, slot_probability, state, state_probability).
+                The two indices maximize their respective sampled distributions.
+                The pattern is the stored Boolean vector or None for an unused
+                slot. Each probability is the mass assigned to its returned index.
+
+        This updates pis_n_1_n and piz_n_1_n without advancing the stream.
+        Repeated calls can yield different predictions. To score an incoming
+        token, use the prediction returned by handle(), which draws its own
+        sample. Decode the pattern before a later insertion can reuse its slot.
         """
 
         # ----------------------------------------------------------------------
@@ -334,13 +402,16 @@ class L3MNTP:
         return z_n_1_n, k_n_1_n, pz_n_1_n, j_n_1_n, ps_n_1_n
 
     def learn(self, z_n_1, k_n_1, j_n_1):
-        """
-        Update the hyperparameters upon the arrival of the next encoded observation $ \\check{\\bf z}_{n+1} $.
+        """Update the state and word pseudo-counts and retain the new context.
 
-        Parameters:
-            z_n_1 (bool[]): Sparsely encoded observation vector $ \\check{\bf z}_{n+1} $ at instant $ n+1 $.
-            k_n_1 (int): Index of the sparse encoded observation at instant $ n+1 $.
-            j_n_1 (int): Index of the sparse encoded state at instant $ n+1 $.
+        Args:
+            z_n_1 (numpy.ndarray): Boolean word vector of shape (dz,).
+            k_n_1 (int): Observed layer 0 slot in [0, cz).
+            j_n_1 (int): State index assigned to the current subsequence
+                in [0, cs).
+
+        The updated word pseudo-count is capped at 16. This low-level method
+        leaves stream counting and subsequence tracking to handle().
         """
 
         # ----------------------------------------------------------------------
@@ -400,11 +471,29 @@ class L3MNTP:
         self.bs_n_n_1 = np.copy(self.bs_n_1_n)
 
     def handle(self, y_n_1):
-        """Predict, score and learn one vocabulary token.
+        """Predict the supplied token from earlier tokens, then learn it.
 
-        Return the anomaly flag, score, predicted token (None for an unused
-        slot), predicted slot, observed slot and predicted state index.
-        Unknown tokens raise ValueError without advancing the stream.
+        Args:
+            y_n_1 (str): One pretokenized word. Map missing words to a known
+                placeholder such as "<unk>" beforehand if desired.
+
+        Returns:
+            tuple: (anomaly, score, predicted_word, predicted_slot,
+                observed_slot, predicted_state). For an occupied prediction
+                slot, score is 1 - piz_n_1_n[observed_slot] and anomaly is
+                true when score exceeds tau. For an unused prediction slot,
+                predicted_word is None, score is zero and anomaly is false.
+
+        Raises:
+            RuntimeError: initialize() has not been called.
+            TypeError: The token is not a string.
+            ValueError: The word is absent or its code is nonbinary or has
+                the wrong active bit count. Validation precedes stream updates.
+
+        The prediction is captured before registering the incoming word.
+        For likelihood calculations, read piz_n_1_n[observed_slot] directly.
+        A newly allocated slot may have represented a different word when
+        the distribution was sampled.
         """
         z_n_1 = self._lookup(y_n_1)
         self.n_1 += 1
@@ -455,13 +544,11 @@ class L3MNTP:
         return anomaly_n_1, score_n_1, y_n_1_n, k_n_1_n, k_n_1, j_n_1_n
 
     def memory_size(self):
-        """
-        Network memory size.
+        """Estimate storage used by learned VGRAM pairs after initialization.
 
-        Return:
-            (float): layer 0 memory size (MB).
-            (float): layer 1 memory size (MB).
-            (float): layer 2 memory size (MB).
+        Returns:
+            tuple: Three sizes in MiB, ordered by layer (0, 1, 2). Estimates
+                exclude unused capacity, the embedding table and Python overhead.
         """
         layer0_mem_size_kilobytes, _, _ = self.wnn_layer0.memory_stats()
         layer0_mem_size_megabytes = layer0_mem_size_kilobytes / 1024
@@ -470,9 +557,7 @@ class L3MNTP:
         return layer0_mem_size_megabytes, layer1_mem_size_megabytes, layer2_mem_size_megabytes
 
     def debug(self):
-        """
-        Debug network.
-        """
+        """Provide a debugging hook. The current implementation does nothing."""
         # self.wnn_layer0.debug()
         # self.wnn_layer1.debug()
         # self.wnn_layer2.debug()

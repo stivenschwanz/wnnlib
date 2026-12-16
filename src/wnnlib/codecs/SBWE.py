@@ -9,7 +9,7 @@ class SBWE():
 	"""Create and look up Sparse Binary Word Embeddings (SBWE).
 
 	Use load_checkpoint() to encode dense vectors with a trained SBWE
-	Top-K encoder. Use load() to populate the vocabulary for word lookup,
+	Top-K encoder. Use load() to populate the vocabulary for word lookup, decoding,
 	nearest-neighbor search, and visualization. The two operations are
 	independent. Encoding a file leaves the vocabulary unchanged.
 
@@ -24,10 +24,12 @@ class SBWE():
 	    codec.encode_file("glove.txt", "codes.txt")
 	    codec.load("codes.txt", binary=True)
 	    codes = codec.encode_words(["river", "bank"])
+	    word = codec.decode(codes[0])
 	"""
 	def __init__(self):
 		"""Initialize an empty vocabulary with no encoder loaded."""
 		self.vectors = {}
+		self._words_by_code = None
 		self.hdim = None
 		self.total = None
 		self._encoder = None
@@ -204,6 +206,7 @@ class SBWE():
 		if not vectors:
 			raise ValueError(f"{filename}: no vectors found.")
 		self.vectors = vectors
+		self._words_by_code = None
 		self.total = len(vectors)
 		self.hdim = width
 		if not binary:
@@ -228,6 +231,44 @@ class SBWE():
 		        the vocabulary.
 		"""
 		return [self._encode(word) for word in words]
+
+	def decode(self, vector):
+		"""Recover the first vocabulary word with exactly this binary code.
+
+		Args:
+		    vector (array-like): One vector of length hdim containing zeros
+		        and ones. Boolean vectors are also accepted.
+
+		Returns:
+		    str or None: The first matching word in vocabulary order, or
+		        None if the code is absent. Shared codes cannot uniquely
+		        identify the original word.
+
+		Raises:
+		    ValueError: No vocabulary is loaded, the vector has the wrong
+		        shape, or the input or vocabulary contains nonbinary values.
+
+		The first call builds a compact reverse index. Use load() to replace
+		the vocabulary, since in-place edits bypass index invalidation.
+		"""
+		if not self.vectors:
+			raise ValueError("Load a vocabulary before decoding.")
+		bits = np.asarray(vector)
+		if bits.shape != (self.hdim,):
+			raise ValueError(f"Expected one vector of length {self.hdim}.")
+		if bits.dtype.kind not in "buif" or not np.all((bits == 0) | (bits == 1)):
+			raise ValueError("Expected only binary values (0 or 1).")
+
+		if self._words_by_code is None:
+			index = {}
+			for word, code in self.vectors.items():
+				# Only binary=True loads are already validated and stored as uint8.
+				if code.dtype != np.uint8 and not np.all((code == 0) | (code == 1)):
+					raise ValueError("Decoding requires a binary vocabulary.")
+				index.setdefault(np.packbits(code.astype(bool, copy=False)).tobytes(), word)
+			self._words_by_code = index
+
+		return self._words_by_code.get(np.packbits(bits.astype(bool, copy=False)).tobytes())
 
 	def encode(self, text):
 		"""Lowercase text and tokenize it with NLTK before lookup.
