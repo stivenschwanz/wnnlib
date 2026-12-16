@@ -1,8 +1,10 @@
+import gc
+from pathlib import Path
+
 import numpy as np
 from wnnlib.vgram import VGRAMArray, VGRAMNode
-from wnnlib.codecs import FixedScalarCodec, AdaptiveScalarCodec
+from wnnlib.codecs.SBWE import SBWE
 from wnnlib.utils.BitUtils import BitUtils
-import gc
 
 
 class L3MNTP:
@@ -11,7 +13,9 @@ class L3MNTP:
     using a non-parametric Bayesian procedure to build a suitable model of the underlying stochastic process emitting
     the tokens.
 
-    Inefficient, slightly pretty, hopefully correct Pythonic (yuck) implementation of the LLM-NTP predictor.
+    Call initialize() with a binary embedding file or a loaded SBWE instance,
+    then pass one vocabulary token at a time to handle(). For the bundled
+    GloVe vectors use az=51 and dz=1024. Set cz to the desired memory capacity.
     """
 
     def __init__(self, cs, ps, alphas,
@@ -54,7 +58,7 @@ class L3MNTP:
         assert alphas > 0
 
         # Check number of activated bits against the minimum distance between sparsely encoded observations
-        assert az > bz > 0
+        assert az <= dz and az // 4 >= bz > 0
 
         # Check maximum number of distinct encoded observations against the maximum
         # number of equiprobable hypothesis in the observation belief
@@ -109,6 +113,7 @@ class L3MNTP:
         self.z_n = None
         self.k_n = None
         self.codec = None
+        self._tokens = {}
         self.z_counter = 0
         self.attention = None
         self.sliding_window = None
@@ -117,9 +122,6 @@ class L3MNTP:
         self.curr_sub_seq = None
         self.j_n_1 = None
         self.n_1 = None
-        self.min_time_series_value = None
-        self.max_time_series_value = None
-        self.time_series_length = None
 
     def __del__(self):
         """
@@ -153,6 +155,7 @@ class L3MNTP:
         self.z_n = None
         self.k_n = None
         self.codec = None
+        self._tokens = {}
         self.z_counter = 0
         self.attention = None
         self.sliding_window = None
@@ -161,83 +164,69 @@ class L3MNTP:
         self.curr_sub_seq = None
         self.j_n_1 = None
         self.n_1 = None
-        self.min_time_series_value = None
-        self.max_time_series_value = None
-        self.time_series_length = None
 
         gc.collect()
         # print(gc.get_stats())
 
     def encode(self, y_n_1):
+        """Return a token's Boolean SBWE vector and its layer-0 memory index.
+
+        Exact matches take precedence over lowercase matches. Nearby codes
+        share the first token learned for their memory slot.
         """
-        Encode the incoming observation $ \\check{\\bf y}_{n+1} $ at instant $ n+1 $.
+        pattern = self._lookup(y_n_1)
+        return pattern, self._remember(y_n_1, pattern)
 
-        Parameters:
-             y_n_1 (float[]): Observation vector at instant $ n + 1 $.
-        Return:
-            (bool[]): Sparsely encoded observation vector $ \\check{\\bf z}_{n+1} $ at instant $ n+1 $.
-            (int): Index of the observation symbol in $ \\boldsymbol{\\Omega}_{z} $.
-        """
+    def _lookup(self, y_n_1):
+        if self.codec is None:
+            raise RuntimeError("Call initialize() before encoding tokens.")
+        if not isinstance(y_n_1, str):
+            raise TypeError("Expected a single string token.")
+        vector, = self.codec.encode_words([y_n_1])
+        if vector is None:
+            raise ValueError(f"Token absent from the SBWE vocabulary: {y_n_1!r}")
+        if not np.all((vector == 0) | (vector == 1)) or np.count_nonzero(vector) != self.az:
+            raise ValueError(f"Expected a binary vector with {self.az} active bits for {y_n_1!r}.")
 
-        # Encode the observation using the adaptive sparse encoder
-        z_n_1 = self.codec.encode(y_n_1)
+        return vector.astype(bool)
 
-        # Find the index of the corresponding input-output pair in memory
-        _, _, k_n_1 = self.wnn_layer0.recall(z_n_1)
-
-        # Check if there is a match
-        if k_n_1 is None:
-            # Learn the new pattern and retrieve the index of the corresponding input-output pair in memory
-            k_n_1 = self.wnn_layer0.learn(z_n_1, self.z_counter)
-
-            # Increment the global counter for statistics purposes
+    def _remember(self, y_n_1, pattern):
+        _, _, index = self.wnn_layer0.recall(pattern)
+        if index is None:
+            index = self.wnn_layer0.learn(pattern, self.z_counter)
+            self._tokens[index] = y_n_1 if y_n_1 in self.codec.vectors else y_n_1.lower()
             self.z_counter += 1
-
-        return z_n_1, k_n_1
+        return index
 
     def decode(self, z_n_1_n):
+        """Return the representative token for a recalled pattern, or None."""
+        if z_n_1_n is None:
+            return None
+        distance, index = self.wnn_layer0.find_closest_pattern(z_n_1_n)
+        if distance <= self.wnn_layer0.max_recall_dist:
+            return self._tokens.get(index)
+        return None
+
+    def initialize(self, embeddings=None):
+        """Reset the predictor using a loaded SBWE instance or a vector file.
+
+        With no argument, load data/glove_sparse_6B_1024d.txt from the
+        repository. The vocabulary must contain binary vectors of width dz
+        with az active bits. A zero context precedes the first token.
         """
-        Decode the predicted observation $ \\hat{\\bf y}_{n+1|n} $ at instant $ n+1 $.
-
-        Parameters:
-             z_n_1_n (bool[]): Sparsely encoded predicted observation vector at instant $ n + 1 $.
-
-        Return:
-            (float[]): Dense observation vector $ \\hat{\\bf y}_{n+1|n} $ at instant $ n+1 $.
-        """
-
-        # Encode the observation using the adaptive sparse encoder
-        y_n_1_n = self.codec.decode(z_n_1_n)
-
-        return y_n_1_n
-
-    def initialize(self, min_time_series_value=None, max_time_series_value=None, time_series_length=None):
-        """
-        Initialize the filter.
-        """
-
-        # ----------------------------------------------------------------------
-        # Initialize time step counter.
-        # ----------------------------------------------------------------------
-        self.n_1 = 0
-        self.min_time_series_value = min_time_series_value
-        self.max_time_series_value = max_time_series_value
-        self.time_series_length = time_series_length
-
-        # ----------------------------------------------------------------------
-        # Initialize codec: a flexible scalar encoder / decoder mapping real
-        # number into sparse representations with $ d_{z} $ bit and up to $ a_{z} $
-        # active bits.
-        # ----------------------------------------------------------------------
-        if min_time_series_value is None or max_time_series_value is None:
-            self.codec = AdaptiveScalarCodec.AdaptiveScalarCodec(number_of_active_bits=self.az,
-                                                                 total_number_of_bits=self.dz,
-                                                                 max_window_size=100)
+        if isinstance(embeddings, SBWE):
+            codec = embeddings
         else:
-            self.codec = FixedScalarCodec.FixedScalarCodec(min_value=min_time_series_value,
-                                                           max_value=max_time_series_value,
-                                                           number_of_active_bits=self.az,
-                                                           total_number_of_bits=self.dz)
+            if embeddings is None:
+                embeddings = Path(__file__).resolve().parents[3] / "data" / "glove_sparse_6B_1024d.txt"
+            codec = SBWE()
+            codec.load(embeddings, binary=True)
+        if not codec.vectors or codec.hdim != self.dz:
+            raise ValueError(f"Expected a loaded SBWE vocabulary of width {self.dz}.")
+        self.codec = codec
+        self.n_1 = 0
+        self.z_counter = 0
+        self._tokens.clear()
 
         # ----------------------------------------------------------------------
         # Initialize layer 0: a single-node layer to store up to $ c_{z} $ distinct
@@ -252,12 +241,8 @@ class L3MNTP:
         # ----------------------------------------------------------------------
         # Initialize the previous observation.
         # ----------------------------------------------------------------------
-        if min_time_series_value is None or max_time_series_value is None:
-            y_0 = 0
-        else:
-            y_0 = (min_time_series_value + max_time_series_value) / 2
-
-        self.z_n, self.k_n = self.encode(y_0)
+        self.z_n = np.zeros(self.dz, dtype=bool)
+        self.k_n = None
 
         # ----------------------------------------------------------------------
         # Initialize the previous hidden state.
@@ -343,7 +328,7 @@ class L3MNTP:
         # Predict the next observation $ \\hat{\\bf z}_{n+1|n} $.
         # ----------------------------------------------------------------------
         k_n_1_n = np.argmax(self.piz_n_1_n)
-        z_n_1_n = self.wnn_layer0.get_pattern_by_output(k_n_1_n)
+        z_n_1_n = self.wnn_layer0.get_pattern_by_index(k_n_1_n)
         pz_n_1_n = self.piz_n_1_n[k_n_1_n]
 
         return z_n_1_n, k_n_1_n, pz_n_1_n, j_n_1_n, ps_n_1_n
@@ -415,34 +400,21 @@ class L3MNTP:
         self.bs_n_n_1 = np.copy(self.bs_n_1_n)
 
     def handle(self, y_n_1):
+        """Predict, score and learn one vocabulary token.
+
+        Return the anomaly flag, score, predicted token (None for an unused
+        slot), predicted slot, observed slot and predicted state index.
+        Unknown tokens raise ValueError without advancing the stream.
         """
-        Handle the current encoded observation using the non-parametric, CL anomaly detector (nP-CLAD).
-
-        Parameters:
-            y_n_1 (float[]): Observation vector at instant $ n + 1 $.
-
-        Returns:
-            (bool): True if the current observation is an anomaly, false otherwise.
-            (float): Anomaly score indicating how likely the current observation is an anomaly.
-            (float[]): Predicted dense observation vector $ \\hat{\bf y}_{n+1|n} = \\boldsymbol{\\Omega}_{y} $.
-        """
-
-        # Increment the time instant
+        z_n_1 = self._lookup(y_n_1)
         self.n_1 += 1
 
         # ----------------------------------------------------------------------
-        # Algorithm 3: nP-CLAD
-        # ----------------------------------------------------------------------
-
-        # ----------------------------------------------------------------------
-        # Step 1: Encode observation.
-        # ----------------------------------------------------------------------
-        z_n_1, k_n_1 = self.encode(y_n_1)
-
-        # ----------------------------------------------------------------------
-        # Step 2: Predict next observation.
+        # Predict before the incoming token can replace a memory slot.
         # ----------------------------------------------------------------------
         z_n_1_n, k_n_1_n, _, j_n_1_n, _ = self.predict()
+        y_n_1_n = self._tokens.get(k_n_1_n)
+        k_n_1 = self._remember(y_n_1, z_n_1)
 
         # ----------------------------------------------------------------------
         # Step 3: Compute the anomaly score.
@@ -479,11 +451,6 @@ class L3MNTP:
         # Step 5: Learn the non-parametric model.
         # ----------------------------------------------------------------------
         self.learn(z_n_1, k_n_1, self.j_n_1)
-
-        # ----------------------------------------------------------------------
-        # Step 6: Decode the predicted observation as $ \\hat{\\bf y}_{n+1|n} $.
-        # ----------------------------------------------------------------------
-        y_n_1_n = self.decode(z_n_1_n)
 
         return anomaly_n_1, score_n_1, y_n_1_n, k_n_1_n, k_n_1, j_n_1_n
 
