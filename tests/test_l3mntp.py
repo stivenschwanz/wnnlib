@@ -78,6 +78,7 @@ def test_reload_and_invalid_inputs(embeddings):
     model.initialize(codec)
     assert model.n_1 == model.wnn_layer2.size == 0
     assert model.j_n_1 is None
+    assert model.responsibilities is None
     assert not model.state_counts.any() and not model.state_totals.any()
     assert model.log_word_probabilities is None
     with pytest.raises(ValueError, match="width"):
@@ -88,10 +89,12 @@ def test_reload_and_invalid_inputs(embeddings):
         predictor(prior_weight=1).initialize(codec)
 
 
-def test_learn_reproduces_scored_history(embeddings):
+@pytest.mark.parametrize("top_k", [1, 3, 8])
+def test_learn_reproduces_scored_history(embeddings, top_k):
     def run(score):
         np.random.seed(42)
-        model = L3MNTP(cs=8, ps=3, az=2, dz=4, forgetting_factor=0.8, observation_distance=0)
+        model = L3MNTP(cs=8, ps=3, az=2, dz=4, forgetting_factor=0.8,
+                       observation_distance=0, top_k=top_k)
         model.initialize(embeddings)
         for word in ["one", "two", "one", "three", "one", "one"]:
             if score:
@@ -104,6 +107,7 @@ def test_learn_reproduces_scored_history(embeddings):
 
     warm, online = run(False), run(True)
     np.testing.assert_array_equal(warm.bs_n_n_1, online.bs_n_n_1)
+    np.testing.assert_array_equal(warm.responsibilities, online.responsibilities)
     np.testing.assert_array_equal(warm.state_counts, online.state_counts)
     np.testing.assert_array_equal(warm.state_totals, online.state_totals)
     np.testing.assert_array_equal(warm.wnn_layer2.counts, online.wnn_layer2.counts)
@@ -163,8 +167,10 @@ def test_training_bit_rates_are_smoothed_and_separate_from_decoding(embeddings):
     np.testing.assert_allclose(model.state_beta_0, 2)
 
 
-def test_map_matches_direct_posterior_with_unequal_state_totals(embeddings):
-    model = predictor(kappa_state=3, likelihood_weight=0.7)
+@pytest.mark.parametrize("top_k,temperature", [(1, 1), (2, 0.5), (4, 2), (6, 1)])
+def test_assignment_matches_direct_posterior_with_unequal_state_totals(embeddings, top_k, temperature):
+    model = predictor(kappa_state=3, likelihood_weight=0.7,
+                      top_k=top_k, state_temperature=temperature)
     model.initialize(embeddings, word_counts={"one": 4, "two": 2})
     rng = np.random.default_rng(42)
     model.state_totals[:] = [0, 2, 3, 5, 7, 11]
@@ -176,12 +182,19 @@ def test_map_matches_direct_posterior_with_unequal_state_totals(embeddings):
         prior = rng.uniform(0.1, 1, model.cs)
         posterior = prior / prior.sum() * likelihood**model.likelihood_weight
         assert model.select_hidden_state(vector, prior) == posterior.argmax()
+        posterior[np.argsort(posterior)[:-top_k]] = 0
+        expected = posterior ** (1 / temperature)
+        actual = model.state_responsibilities(vector, prior)
+        np.testing.assert_allclose(actual, expected / expected.sum())
+        assert np.count_nonzero(actual) == top_k
+        assert model.responsibilities is None
 
 
-def test_assignment_changes_without_leaking_the_target_into_prediction(embeddings):
+@pytest.mark.parametrize("top_k", [1, 2])
+def test_assignment_changes_without_leaking_the_target_into_prediction(embeddings, top_k):
     def run(word):
         np.random.seed(13)
-        model = predictor(kappa_z=2, state_distance=0)
+        model = predictor(kappa_z=2, state_distance=0, top_k=top_k)
         model.initialize(embeddings)
         model.learn("one")
         result = model.handle(word)
@@ -194,11 +207,70 @@ def test_assignment_changes_without_leaking_the_target_into_prediction(embedding
     np.testing.assert_array_equal(same_probs, other_probs)
 
 
+def test_soft_update_conserves_weight_and_discounts_by_responsibility(embeddings, monkeypatch):
+    model = predictor(top_k=2, state_temperature=2, likelihood_weight=0,
+                      learning_rate=2, forgetting_factor=0.25)
+    model.initialize(embeddings)
+    priors = np.array([[9, 4, 1, 1, 1, 1], [4, 1, 4, 1, 1, 1]], dtype=float)
+    updates = []
+    monkeypatch.setattr(model.wnn_layer1, "recall", lambda _: priors[[len(updates)]])
+    monkeypatch.setattr(model.wnn_layer1, "learn", lambda _, alpha: updates.append(alpha.copy()))
+
+    first = model.handle("one")
+    assert first.assigned_state == 0
+    np.testing.assert_allclose(model.responsibilities, [0.6, 0.4, 0, 0, 0, 0])
+    np.testing.assert_allclose(updates[0], priors[0] + 2 * model.responsibilities)
+    np.testing.assert_allclose(model.state_totals, [1.2, 0.8, 0, 0, 0, 0])
+
+    model.learn("three")
+    np.testing.assert_allclose(model.responsibilities, [0.5, 0, 0.5, 0, 0, 0])
+    np.testing.assert_allclose(updates[1], priors[1] + 2 * model.responsibilities)
+    # State 0 retains sqrt(0.25) of its previous evidence. State 1 is untouched.
+    np.testing.assert_allclose(model.state_totals, [1.6, 0.8, 1, 0, 0, 0])
+    np.testing.assert_allclose(model.state_counts[:3], [[0.6, 0.6, 1, 1],
+                                                       [0.8, 0.8, 0, 0],
+                                                       [0, 0, 1, 1]])
+    # The shared belief memory receives exactly one full update per word.
+    assert model.wnn_layer2.size == 1
+    assert model.wnn_layer2.totals[0] == pytest.approx(2.5)
+    np.testing.assert_allclose(model.wnn_layer2.counts[0], [0.5, 0.5, 2, 2])
+    assert model.bs_n_n_1.sum() == model.ps
+
+
+def test_soft_cutoff_ties_are_seeded_and_repeatable(embeddings):
+    def tied_states(seed):
+        np.random.seed(seed)
+        model = predictor(top_k=3)
+        model.initialize(embeddings)
+        vector, _ = model.encode("one")
+        r = model.state_responsibilities(vector, np.ones(model.cs))
+        active = np.flatnonzero(r)
+        assert len(active) == 3
+        np.testing.assert_allclose(r[active], 1 / 3)
+        result = model.handle("one")
+        assert result.assigned_state == active[0]
+        np.testing.assert_array_equal(r, model.responsibilities)
+        return tuple(active)
+
+    assert tied_states(42) == tied_states(42)
+    assert len({tied_states(seed) for seed in range(5)}) > 1
+
+
+def test_cold_softmax_is_finite_for_extreme_prior_ratios(embeddings):
+    model = predictor(top_k=6, state_temperature=1e-308, likelihood_weight=0)
+    model.initialize(embeddings)
+    prior = [1e-300, 1, 2, 3, 4, 1e300]
+    r = model.state_responsibilities(model.encode("one")[0], prior)
+    np.testing.assert_array_equal(r, [0, 0, 0, 0, 0, 1])
+
+
 @pytest.mark.parametrize("invalid", [
     {"az": 4, "dz": 4}, {"kappa_z": 0}, {"temperature": 0}, {"learning_rate": np.nan},
     {"forgetting_factor": 1.1}, {"prior_weight": -1}, {"max_contexts": 0},
     {"likelihood_weight": -1}, {"likelihood_weight": np.inf}, {"likelihood_weight": np.nan},
     {"kappa_state": 0}, {"kappa_state": np.inf},
+    {"top_k": 0}, {"top_k": 129}, {"top_k": 2.5}, {"top_k": True},
+    {"state_temperature": 0}, {"state_temperature": np.nan}, {"state_temperature": np.inf},
 ])
 def test_invalid_parameters(invalid):
     with pytest.raises(ValueError):

@@ -75,13 +75,26 @@ belief. Map absent tokens to `<unk>` before passing them to the model.
 
 L3MNTP keeps the Dirichlet state layer and learns per-context Beta–Bernoulli
 bit counts. The decoder normalizes embedding likelihoods over SBWE rows.
-After scoring each word, the model assigns it to the state that maximizes
-the log transition prior plus `likelihood_weight` times the embedding log
-likelihood under that state's own bit counts. The default weight of 1
-gives MAP assignment. A weight of 0 uses only the transition prior.
-`step.predicted_state` comes from the forecast and `step.assigned_state`
-includes evidence from the incoming word. The state indices range from
-0 to `cs - 1`. The extra state statistics use `8 * cs * (dz + 1)` bytes.
+After scoring each word, the model ranks states by the log transition
+prior plus `likelihood_weight` times the embedding log likelihood under
+each state's own bit counts. A weight of 0 uses only the transition prior.
+
+The default `top_k=1` assigns the entire observation to the highest-scoring
+state (MAP). Set `top_k=4` to share the observation among the four highest
+scores, or `top_k=cs` to use every state. The model divides the retained
+scores by `state_temperature` (default 1) and applies softmax. This is
+independent of the word decoder's `temperature`. Seed NumPy before
+`initialize()` to reproduce random tie priorities at a soft cutoff.
+
+After `learn()` or `handle()`, `model.responsibilities` contains the last
+assignment weights in state order. Each state with weight `r` receives
+`learning_rate * r` transition and observation evidence and retains
+`forgetting_factor ** r` of its previous bit evidence. The belief memory
+still receives one full update per token. `step.predicted_state` comes
+from the forecast and `step.assigned_state` is the index with the largest
+responsibility after observing the word. State indices range from 0 to
+`cs - 1`. The state bit counts and totals use `8 * cs * (dz + 1)` bytes
+regardless of `top_k`.
 
 For embeddings with uneven activation frequencies, pass training-only
 `word_counts` to `initialize`. The model uses their average bit frequencies,

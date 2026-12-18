@@ -38,10 +38,12 @@ class L3MNTP:
     Beta priors give the next embedding's predictive bit probabilities.
     SBWE normalizes the resulting likelihoods over all vocabulary rows.
 
-    After scoring a word, assign it to the maximum a posteriori (MAP)
-    state. The transition prior comes from the same layer 1 recall used
-    for prediction. Each of the cs states has its own Beta–Bernoulli
-    statistics for this assignment, separate from layer 2's belief keys.
+    After scoring a word, distribute its weight across the top_k states
+    by posterior probability. The default top_k=1 gives maximum a
+    posteriori (MAP) assignment. The transition prior comes from the same
+    layer 1 recall used for prediction. Each state has its own Beta–Bernoulli
+    statistics, separate from layer 2's belief keys. After learn() or
+    handle(), responsibilities holds the last assignment in state order.
 
     Each word has a stable row ID for history and scoring. Words sharing a
     code have equal embedding likelihoods, but retain separate identities.
@@ -64,7 +66,7 @@ class L3MNTP:
                  max_contexts=4096, learning_rate=1.0, sub_seq_len=4,
                  forgetting_factor=1.0, temperature=1.0,
                  prior_weight=0.0, surprise_threshold=np.inf, likelihood_weight=1.0,
-                 kappa_state=None):
+                 kappa_state=None, top_k=1, state_temperature=1.0):
         """Configure the model. Call initialize() before processing words.
 
         Args:
@@ -80,22 +82,31 @@ class L3MNTP:
             learning_rate: Positive observation weight for both layers.
             sub_seq_len: Number of recent word IDs retained for inspection.
                 History tuples do not determine the state index.
-            forgetting_factor: Fraction of evidence retained on each update
-                to a state or context, in (0, 1]. One preserves all evidence.
+            forgetting_factor: Fraction of evidence retained per context
+                update, in (0, 1]. A state with responsibility r retains
+                forgetting_factor ** r of its previous bit evidence.
             temperature: Positive divisor applied to vocabulary scores.
             prior_weight: Weight of the optional smoothed training unigram
                 log prior. Zero gives pure embedding likelihoods.
             surprise_threshold: Flag words above this surprise in nats.
                 The default disables anomaly flags.
             likelihood_weight: Nonnegative multiplier on the embedding log
-                likelihood for state assignment. One gives ordinary MAP.
+                likelihood for state assignment. One uses the full likelihood.
                 Zero uses the transition prior alone.
             kappa_state: Beta prior concentration for state assignment.
                 Defaults to kappa_z. Does not change layer 2 predictions
                 given a fixed belief and observation memory.
+            top_k: Number of highest-scoring states to retain, from 1
+                (hard MAP) to cs (full posterior).
+            state_temperature: Positive divisor for retained state scores
+                before softmax. One preserves posterior ratios. Higher
+                values spread learning more evenly across retained states.
         """
         if not cs > ps > 0 or sub_seq_len < 2:
             raise ValueError("Require cs > ps > 0 and sub_seq_len >= 2.")
+        if (isinstance(top_k, bool) or not isinstance(top_k, (int, np.integer))
+                or not 1 <= top_k <= cs):
+            raise ValueError("top_k must be an integer between 1 and cs.")
         if not 0 < az < dz:
             raise ValueError("Require 0 < az < dz for a proper Beta prior.")
         if not 0 <= state_distance <= dz + cs + ps:
@@ -107,7 +118,8 @@ class L3MNTP:
         if kappa_state is None:
             kappa_state = kappa_z
         for name, value in (("alpha_s", alpha_s), ("kappa_z", kappa_z), ("kappa_state", kappa_state),
-                            ("learning_rate", learning_rate), ("temperature", temperature)):
+                            ("learning_rate", learning_rate), ("temperature", temperature),
+                            ("state_temperature", state_temperature)):
             if not np.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive.")
         if not np.isfinite(prior_weight) or prior_weight < 0 or not surprise_threshold >= 0:
@@ -118,6 +130,8 @@ class L3MNTP:
 
         self.kappa_state = kappa_state
         self.likelihood_weight = likelihood_weight
+        self.top_k = top_k
+        self.state_temperature = state_temperature
         self.cs = cs
         self.ps = ps
         self.alpha_s_0 = np.full(cs, alpha_s, dtype=float)
@@ -143,7 +157,7 @@ class L3MNTP:
         Defaults to the repository's GloVe file. Validation and CSR indexing
         cover every word, including those absent from the training stream.
         Reuse the loaded codec across runs. Optional training-only word_counts
-        set the prior bit frequencies for MAP assignment. Without counts each
+        set the prior bit frequencies for state assignment. Without counts each
         bit starts at az / dz. Positive prior_weight also uses the counts for
         lexical scoring and requires them. Never include evaluation counts.
         """
@@ -196,6 +210,10 @@ class L3MNTP:
         self.state_alpha_0 = self.kappa_state * rates
         self.state_beta_0 = self.kappa_state * (1 - rates)
         self.j_n_1 = None
+        self.responsibilities = None
+        # Randomize only the order of exact ties at the soft cutoff.
+        # Keep repeated queries deterministic and the MAP RNG stream intact.
+        self._tie_priority = np.random.permutation(self.cs) if 1 < self.top_k < self.cs else None
         prior = self.alpha_s_0.copy()
         prior[0] += self.learning_rate
         self.bs_n_n_1, _, _ = BitUtils.belief(self.cs, self.ps, prior)
@@ -259,13 +277,18 @@ class L3MNTP:
         return self.words[best], float(np.exp(self.log_word_probabilities[best]))
 
     def select_hidden_state(self, vector, alpha_s):
-        """Return the MAP state for one binary observation without learning.
+        """Return the highest-responsibility state, breaking retained ties by index."""
+        return int(self.state_responsibilities(vector, alpha_s).argmax())
+
+    def state_responsibilities(self, vector, alpha_s):
+        """Return a normalized vector of length cs without learning.
 
         vector is the observed embedding. alpha_s contains the positive
         layer 1 Dirichlet counts recalled before observing the word. For
         each state, combine the log prior with the weighted sum of log
         predictive probabilities for both active and inactive bits.
-        Exact ties select the lowest index.
+        Only the top_k states receive weight. MAP ties select the lowest
+        index. For a soft cutoff, initialize() randomizes tie priority once.
         """
         self._check_vocabulary()
         vector = np.asarray(vector)
@@ -276,30 +299,44 @@ class L3MNTP:
             raise ValueError("Expected one finite positive prior count per state.")
 
         # The normalizer of the transition prior is constant across states.
-        log_prior = np.log(alpha_s)
-        if self.likelihood_weight == 0:
-            return int(log_prior.argmax())
-        evidence = np.where(
-            vector,
-            self.state_alpha_0 + self.state_counts,
-            self.state_beta_0 + (self.state_totals[:, None] - self.state_counts),
-        )
-        log_likelihood = np.log(evidence).sum(axis=1) - self.dz * np.log(self.kappa_state + self.state_totals)
-        return int(np.argmax(log_prior + self.likelihood_weight * log_likelihood))
+        scores = np.log(alpha_s)
+        if self.likelihood_weight:
+            evidence = np.where(
+                vector,
+                self.state_alpha_0 + self.state_counts,
+                self.state_beta_0 + (self.state_totals[:, None] - self.state_counts),
+            )
+            log_likelihood = np.log(evidence).sum(axis=1) - self.dz * np.log(self.kappa_state + self.state_totals)
+            scores += self.likelihood_weight * log_likelihood
+
+        if self.top_k == 1:
+            weights = np.zeros(self.cs)
+            weights[scores.argmax()] = 1.0
+            return weights
+        if self.top_k < self.cs:
+            order = np.lexsort((self._tie_priority, -scores))
+            scores[order[self.top_k:]] = -np.inf
+        # Center before scaling so even very small temperatures remain stable.
+        with np.errstate(over="ignore", under="ignore"):
+            weights = np.exp((scores - scores.max()) / self.state_temperature)
+        return weights / weights.sum()
 
     def _update(self, vector, word_id, alpha_s):
-        """Assign from pre-update evidence, then learn the state and context."""
-        state = self.select_hidden_state(vector, alpha_s)
-        self.j_n_1 = state
+        """Share one observation across states, then update one belief context."""
+        self.responsibilities = self.state_responsibilities(vector, alpha_s)
+        self.j_n_1 = int(self.responsibilities.argmax())
         self.curr_sub_seq = (word_id,) + self.curr_sub_seq[:-1]
         active = np.flatnonzero(vector)
+        states = np.flatnonzero(self.responsibilities)
+        weights = self.learning_rate * self.responsibilities
         if self.forgetting_factor != 1:
-            self.state_counts[state] *= self.forgetting_factor
-            self.state_totals[state] *= self.forgetting_factor
-        self.state_counts[state, active] += self.learning_rate
-        self.state_totals[state] += self.learning_rate
+            decay = self.forgetting_factor ** self.responsibilities[states]
+            self.state_counts[states] *= decay[:, None]
+            self.state_totals[states] *= decay
+        self.state_counts[np.ix_(states, active)] += weights[states, None]
+        self.state_totals += weights
 
-        alpha_s[state] += self.learning_rate
+        alpha_s += weights
         self.wnn_layer1.learn(self._state_input(), alpha_s)
         self.bs_n_n_1, _, _ = BitUtils.belief(self.cs, self.ps, alpha_s)
         self.wnn_layer2.update(self.bs_n_n_1, active, self.learning_rate)
