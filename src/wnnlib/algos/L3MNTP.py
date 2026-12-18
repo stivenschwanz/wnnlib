@@ -13,7 +13,7 @@ from wnnlib.vgram.VGRAMCountMemory import VGRAMCountMemory
 
 @dataclass(frozen=True)
 class TokenResult:
-    """Forecast and observed word log probability captured before learning."""
+    """One online step. predicted_state precedes observation, assigned_state uses it."""
 
     predicted_word: str
     predicted_id: int
@@ -21,6 +21,7 @@ class TokenResult:
     predicted_state: int
     log_probability: float
     anomaly: bool
+    assigned_state: int
 
     @property
     def score(self):
@@ -36,6 +37,11 @@ class L3MNTP:
     with a vector of bit counts and a total observation weight. Independent
     Beta priors give the next embedding's predictive bit probabilities.
     SBWE normalizes the resulting likelihoods over all vocabulary rows.
+
+    After scoring a word, assign it to the maximum a posteriori (MAP)
+    state. The transition prior comes from the same layer 1 recall used
+    for prediction. Each of the cs states has its own Beta–Bernoulli
+    statistics for this assignment, separate from layer 2's belief keys.
 
     Each word has a stable row ID for history and scoring. Words sharing a
     code have equal embedding likelihoods, but retain separate identities.
@@ -57,7 +63,8 @@ class L3MNTP:
                  kappa_z=100.0, state_distance=4, observation_distance=2,
                  max_contexts=4096, learning_rate=1.0, sub_seq_len=4,
                  forgetting_factor=1.0, temperature=1.0,
-                 prior_weight=0.0, surprise_threshold=np.inf):
+                 prior_weight=0.0, surprise_threshold=np.inf, likelihood_weight=1.0,
+                 kappa_state=None):
         """Configure the model. Call initialize() before processing words.
 
         Args:
@@ -71,14 +78,21 @@ class L3MNTP:
             observation_distance: Hamming threshold for layer 2.
             max_contexts: Maximum number of layer 2 belief patterns.
             learning_rate: Positive observation weight for both layers.
-            sub_seq_len: Number of recent word IDs defining the state.
-            forgetting_factor: Retained fraction of a context's evidence
-                per update, in (0, 1]. One preserves all evidence.
+            sub_seq_len: Number of recent word IDs retained for inspection.
+                History tuples do not determine the state index.
+            forgetting_factor: Fraction of evidence retained on each update
+                to a state or context, in (0, 1]. One preserves all evidence.
             temperature: Positive divisor applied to vocabulary scores.
             prior_weight: Weight of the optional smoothed training unigram
                 log prior. Zero gives pure embedding likelihoods.
             surprise_threshold: Flag words above this surprise in nats.
                 The default disables anomaly flags.
+            likelihood_weight: Nonnegative multiplier on the embedding log
+                likelihood for state assignment. One gives ordinary MAP.
+                Zero uses the transition prior alone.
+            kappa_state: Beta prior concentration for state assignment.
+                Defaults to kappa_z. Does not change layer 2 predictions
+                given a fixed belief and observation memory.
         """
         if not cs > ps > 0 or sub_seq_len < 2:
             raise ValueError("Require cs > ps > 0 and sub_seq_len >= 2.")
@@ -90,13 +104,20 @@ class L3MNTP:
             raise ValueError("Invalid observation distance or context capacity.")
         if not 0 < forgetting_factor <= 1:
             raise ValueError("Forgetting factor must be in (0, 1].")
-        for name, value in (("alpha_s", alpha_s), ("kappa_z", kappa_z),
+        if kappa_state is None:
+            kappa_state = kappa_z
+        for name, value in (("alpha_s", alpha_s), ("kappa_z", kappa_z), ("kappa_state", kappa_state),
                             ("learning_rate", learning_rate), ("temperature", temperature)):
             if not np.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive.")
         if not np.isfinite(prior_weight) or prior_weight < 0 or not surprise_threshold >= 0:
             raise ValueError("Prior weight and surprise threshold must be nonnegative.")
 
+        if not np.isfinite(likelihood_weight) or likelihood_weight < 0:
+            raise ValueError("likelihood_weight must be finite and nonnegative.")
+
+        self.kappa_state = kappa_state
+        self.likelihood_weight = likelihood_weight
         self.cs = cs
         self.ps = ps
         self.alpha_s_0 = np.full(cs, alpha_s, dtype=float)
@@ -121,8 +142,10 @@ class L3MNTP:
 
         Defaults to the repository's GloVe file. Validation and CSR indexing
         cover every word, including those absent from the training stream.
-        Reuse the loaded codec across runs. If prior_weight is positive,
-        provide training-only word_counts keyed by vocabulary spelling.
+        Reuse the loaded codec across runs. Optional training-only word_counts
+        set the prior bit frequencies for MAP assignment. Without counts each
+        bit starts at az / dz. Positive prior_weight also uses the counts for
+        lexical scoring and requires them. Never include evaluation counts.
         """
         if isinstance(embeddings, SBWE):
             codec = embeddings
@@ -136,15 +159,20 @@ class L3MNTP:
         if np.any(np.diff(codec.embedding_matrix.indptr) != self.az):
             raise ValueError(f"Every word must have {self.az} active bits.")
 
+        if self.prior_weight and word_counts is None:
+            raise ValueError("Supply training word_counts when prior_weight is positive.")
         log_prior = None
-        if self.prior_weight:
-            if word_counts is None:
-                raise ValueError("Supply training word_counts when prior_weight is positive.")
+        rates = np.full(self.dz, self.az / self.dz)
+        if word_counts is not None:
             frequencies = np.fromiter((word_counts.get(w, 0) for w in codec.words), dtype=float)
             if not np.isfinite(frequencies).all() or np.any(frequencies < 0):
                 raise ValueError("Word counts must be finite and nonnegative.")
-            # The denominator of the add-one prior cancels in log-softmax.
-            log_prior = self.prior_weight * np.log1p(frequencies)
+            # One uniform pseudo-observation keeps all bit rates strictly
+            # between zero and one, including bits absent from training.
+            rates = (codec.embedding_matrix.T @ frequencies + rates) / (frequencies.sum() + 1)
+            if self.prior_weight:
+                # The denominator of the add-one prior cancels in log-softmax.
+                log_prior = self.prior_weight * np.log1p(frequencies)
 
         self.codec = codec
         self.words = codec.words
@@ -163,9 +191,11 @@ class L3MNTP:
         self.n_1 = 0
         self.z_n = np.zeros(self.dz, dtype=bool)
         self.curr_sub_seq = (None,) * self.sub_seq_len
-        self.sub_seqs = {self.curr_sub_seq: 0}
-        self.sub_seq_counter = 0
-        self.j_n_1 = 0
+        self.state_counts = np.zeros((self.cs, self.dz))
+        self.state_totals = np.zeros(self.cs)
+        self.state_alpha_0 = self.kappa_state * rates
+        self.state_beta_0 = self.kappa_state * (1 - rates)
+        self.j_n_1 = None
         prior = self.alpha_s_0.copy()
         prior[0] += self.learning_rate
         self.bs_n_n_1, _, _ = BitUtils.belief(self.cs, self.ps, prior)
@@ -200,15 +230,21 @@ class L3MNTP:
     def _state_input(self):
         return np.concatenate((self.z_n, self.bs_n_n_1))
 
-    def _forecast_bits(self):
-        """Sample the state belief and integrate out the Bernoulli parameters."""
+    def _forecast(self, *, score_words):
+        """Return the recalled state counts used for this forecast and update."""
         alpha_s = self.wnn_layer1.recall(self._state_input())[0]
         belief, _, self.pis_n_1_n = BitUtils.belief(self.cs, self.ps, alpha_s)
         counts, total = self.wnn_layer2.recall(belief)
         alpha_z = self.alpha_z_0 + counts
         beta_z = self.beta_z_0 + (total - counts)
         self.bit_probabilities = alpha_z / (self.kappa_z + total)
-        return np.log(alpha_z) - np.log(beta_z)
+        self.log_word_probabilities = None
+        if score_words:
+            self.log_word_probabilities = self.codec.score_vocabulary(
+                np.log(alpha_z) - np.log(beta_z),
+                temperature=self.temperature, log_prior=self.log_prior,
+            )
+        return alpha_s
 
     def predict(self):
         """Return (word, probability) for the highest-scoring vocabulary row.
@@ -218,28 +254,55 @@ class L3MNTP:
         order. Use handle() alone when evaluating the next observation.
         """
         self._check_vocabulary()
-        self.log_word_probabilities = self.codec.score_vocabulary(
-            self._forecast_bits(), temperature=self.temperature, log_prior=self.log_prior,
-        )
+        self._forecast(score_words=True)
         best = int(self.log_word_probabilities.argmax())
         return self.words[best], float(np.exp(self.log_word_probabilities[best]))
 
-    def _update(self, vector, word_id):
-        """Update the Dirichlet state, then learn under its reconstructed belief."""
-        self.curr_sub_seq = (word_id,) + self.curr_sub_seq[:-1]
-        if self.curr_sub_seq not in self.sub_seqs:
-            self.sub_seq_counter += self.ps
-            if self.sub_seq_counter >= self.cs:
-                self.sub_seq_counter = (self.sub_seq_counter + 1) % self.cs
-            self.sub_seqs[self.curr_sub_seq] = self.sub_seq_counter
-        self.j_n_1 = self.sub_seqs[self.curr_sub_seq]
+    def select_hidden_state(self, vector, alpha_s):
+        """Return the MAP state for one binary observation without learning.
 
-        state_input = self._state_input()
-        alpha_s = self.wnn_layer1.recall(state_input)[0]
-        alpha_s[self.j_n_1] += self.learning_rate
-        self.wnn_layer1.learn(state_input, alpha_s)
+        vector is the observed embedding. alpha_s contains the positive
+        layer 1 Dirichlet counts recalled before observing the word. For
+        each state, combine the log prior with the weighted sum of log
+        predictive probabilities for both active and inactive bits.
+        Exact ties select the lowest index.
+        """
+        self._check_vocabulary()
+        vector = np.asarray(vector)
+        alpha_s = np.asarray(alpha_s, dtype=float)
+        if vector.shape != (self.dz,) or not np.all((vector == 0) | (vector == 1)):
+            raise ValueError("Expected a binary vector of width dz.")
+        if alpha_s.shape != (self.cs,) or not np.all(np.isfinite(alpha_s) & (alpha_s > 0)):
+            raise ValueError("Expected one finite positive prior count per state.")
+
+        # The normalizer of the transition prior is constant across states.
+        log_prior = np.log(alpha_s)
+        if self.likelihood_weight == 0:
+            return int(log_prior.argmax())
+        evidence = np.where(
+            vector,
+            self.state_alpha_0 + self.state_counts,
+            self.state_beta_0 + (self.state_totals[:, None] - self.state_counts),
+        )
+        log_likelihood = np.log(evidence).sum(axis=1) - self.dz * np.log(self.kappa_state + self.state_totals)
+        return int(np.argmax(log_prior + self.likelihood_weight * log_likelihood))
+
+    def _update(self, vector, word_id, alpha_s):
+        """Assign from pre-update evidence, then learn the state and context."""
+        state = self.select_hidden_state(vector, alpha_s)
+        self.j_n_1 = state
+        self.curr_sub_seq = (word_id,) + self.curr_sub_seq[:-1]
+        active = np.flatnonzero(vector)
+        if self.forgetting_factor != 1:
+            self.state_counts[state] *= self.forgetting_factor
+            self.state_totals[state] *= self.forgetting_factor
+        self.state_counts[state, active] += self.learning_rate
+        self.state_totals[state] += self.learning_rate
+
+        alpha_s[state] += self.learning_rate
+        self.wnn_layer1.learn(self._state_input(), alpha_s)
         self.bs_n_n_1, _, _ = BitUtils.belief(self.cs, self.ps, alpha_s)
-        self.wnn_layer2.update(self.bs_n_n_1, np.flatnonzero(vector), self.learning_rate)
+        self.wnn_layer2.update(self.bs_n_n_1, active, self.learning_rate)
         self.z_n = vector
         self.n_1 += 1
 
@@ -250,9 +313,8 @@ class L3MNTP:
         No word distribution is available for this step.
         """
         vector, word_id = self.encode(word)
-        self._forecast_bits()
-        self.log_word_probabilities = None
-        self._update(vector, word_id)
+        alpha_s = self._forecast(score_words=False)
+        self._update(vector, word_id, alpha_s)
 
     def handle(self, word):
         """Score one incoming token before learning it and return a TokenResult.
@@ -261,16 +323,19 @@ class L3MNTP:
         the surprise used for both anomaly detection and perplexity.
         """
         vector, observed = self.encode(word)
-        predicted, _ = self.predict()
+        alpha_s = self._forecast(score_words=True)
+        predicted = int(self.log_word_probabilities.argmax())
+        predicted_state = int(self.pis_n_1_n.argmax())
         log_probability = float(self.log_word_probabilities[observed])
-        result = TokenResult(
-            predicted_word=predicted, predicted_id=self.word_to_id[predicted],
-            observed_id=observed, predicted_state=int(self.pis_n_1_n.argmax()),
+        self._update(vector, observed, alpha_s)
+        return TokenResult(
+            predicted_word=self.words[predicted], predicted_id=predicted,
+            observed_id=observed, predicted_state=predicted_state, assigned_state=self.j_n_1,
             log_probability=log_probability, anomaly=-log_probability > self.surprise_threshold,
         )
-        self._update(vector, observed)
-        return result
 
     def memory_size(self):
         """Return used state and observation memory in MiB, excluding the vocabulary."""
-        return tuple(layer.memory_stats()[0] / 1024 for layer in (self.wnn_layer1, self.wnn_layer2))
+        state_bytes = self.state_counts.nbytes + self.state_totals.nbytes
+        return (self.wnn_layer1.memory_stats()[0] / 1024 + state_bytes / 1024**2,
+                self.wnn_layer2.memory_stats()[0] / 1024)

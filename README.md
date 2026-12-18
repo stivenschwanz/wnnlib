@@ -63,7 +63,7 @@ model = L3MNTP(cs=32, ps=4, az=51, dz=1024)
 model.initialize(codec)
 model.learn("the")
 step = model.handle("river")
-print(step.predicted_word, step.log_probability)
+print(step.predicted_word, step.log_probability, step.assigned_state)
 next_word, probability = model.predict()
 ```
 
@@ -75,6 +75,22 @@ belief. Map absent tokens to `<unk>` before passing them to the model.
 
 L3MNTP keeps the Dirichlet state layer and learns per-context Beta–Bernoulli
 bit counts. The decoder normalizes embedding likelihoods over SBWE rows.
+After scoring each word, the model assigns it to the state that maximizes
+the log transition prior plus `likelihood_weight` times the embedding log
+likelihood under that state's own bit counts. The default weight of 1
+gives MAP assignment. A weight of 0 uses only the transition prior.
+`step.predicted_state` comes from the forecast and `step.assigned_state`
+includes evidence from the incoming word. The state indices range from
+0 to `cs - 1`. The extra state statistics use `8 * cs * (dz + 1)` bytes.
+
+For embeddings with uneven activation frequencies, pass training-only
+`word_counts` to `initialize`. The model uses their average bit frequencies,
+smoothed with one uniform pseudo-observation, as its state prior means.
+Without counts it uses `az / dz` for every bit. This uniform prior can
+concentrate learning in one state. Inspect `model.state_totals` after warm-up.
+`kappa_state` controls the strength of the state prior and defaults to
+`kappa_z`. The separate `prior_weight` controls the lexical prior in word scoring.
+
 `max_contexts` bounds the number of observation contexts. It leaves the
 vocabulary intact. Existing experiments using `cz`, `pz`, `alphaz` and the
 six-value return tuple can use

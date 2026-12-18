@@ -77,6 +77,8 @@ def test_reload_and_invalid_inputs(embeddings):
         model.predict()
     model.initialize(codec)
     assert model.n_1 == model.wnn_layer2.size == 0
+    assert model.j_n_1 is None
+    assert not model.state_counts.any() and not model.state_totals.any()
     assert model.log_word_probabilities is None
     with pytest.raises(ValueError, match="width"):
         L3MNTP(az=2, dz=8).initialize(codec)
@@ -102,14 +104,101 @@ def test_learn_reproduces_scored_history(embeddings):
 
     warm, online = run(False), run(True)
     np.testing.assert_array_equal(warm.bs_n_n_1, online.bs_n_n_1)
+    np.testing.assert_array_equal(warm.state_counts, online.state_counts)
+    np.testing.assert_array_equal(warm.state_totals, online.state_totals)
     np.testing.assert_array_equal(warm.wnn_layer2.counts, online.wnn_layer2.counts)
     np.testing.assert_array_equal(warm.wnn_layer2.frequencies, online.wnn_layer2.frequencies)
     np.testing.assert_array_equal(warm.log_word_probabilities, online.log_word_probabilities)
 
 
+@pytest.mark.parametrize("weight,expected", [(0, 1), (0.5, 1), (1, 0)])
+def test_map_balances_transition_prior_and_full_bit_likelihood(embeddings, weight, expected):
+    model = predictor(kappa_z=2, likelihood_weight=weight)
+    model.initialize(embeddings)
+    model.learn("one")
+    assert model.j_n_1 == 0  # Identical priors and no evidence.
+    prior = np.array([1, 2, 1, 1, 1, 1])
+    # The full likelihood ratio is (4/3)^4 > 2. Using only the active
+    # bits would give (4/3)^2 < 2 and incorrectly choose state 1 at weight 1.
+    assert model.select_hidden_state(model.codec.vectors["one"], prior) == expected
+    assert model.select_hidden_state(model.codec.vectors["three"], prior) == 1
+    assert model.state_totals.sum() == 1
+    assert model.n_1 == 1
+
+
+def test_state_learning_uses_one_recall_and_pre_update_counts(embeddings, monkeypatch):
+    model = predictor(kappa_z=2, learning_rate=2, forgetting_factor=0.5)
+    model.initialize(embeddings)
+    recalls = []
+
+    def recall(pattern):
+        recalls.append(pattern.copy())
+        return np.ones((1, model.cs))
+
+    monkeypatch.setattr(model.wnn_layer1, "recall", recall)
+    assert model.handle("one").assigned_state == 0
+    assert model.handle("three").assigned_state == 1
+    assert model.handle("one").assigned_state == 0
+    assert len(recalls) == 3
+    np.testing.assert_array_equal(model.state_totals, [3, 2, 0, 0, 0, 0])
+    np.testing.assert_array_equal(model.state_counts[0], [3, 3, 0, 0])
+    np.testing.assert_array_equal(model.state_counts[1], [0, 0, 2, 2])
+    np.testing.assert_array_equal(model.state_counts.sum(axis=1), model.az * model.state_totals)
+    model.predict()
+    assert model.n_1 == 3 and model.state_totals.sum() == 5
+
+
+def test_training_bit_rates_are_smoothed_and_separate_from_decoding(embeddings):
+    model = predictor(kappa_z=10, kappa_state=4)
+    model.initialize(embeddings, word_counts={"one": 2, "two": 1})
+    # Three training words plus one pseudo-observation with mean 0.5.
+    np.testing.assert_allclose(model.state_alpha_0, [3.5, 2.5, 1.5, 0.5])
+    np.testing.assert_allclose(model.state_beta_0, [0.5, 1.5, 2.5, 3.5])
+    assert not model.state_totals.any()
+    model.predict()
+    np.testing.assert_allclose(model.bit_probabilities, 0.5)
+    np.testing.assert_allclose(np.exp(model.log_word_probabilities), 0.25)
+    model.initialize(embeddings)
+    np.testing.assert_allclose(model.state_alpha_0, 2)
+    np.testing.assert_allclose(model.state_beta_0, 2)
+
+
+def test_map_matches_direct_posterior_with_unequal_state_totals(embeddings):
+    model = predictor(kappa_state=3, likelihood_weight=0.7)
+    model.initialize(embeddings, word_counts={"one": 4, "two": 2})
+    rng = np.random.default_rng(42)
+    model.state_totals[:] = [0, 2, 3, 5, 7, 11]
+    for i, total in enumerate(model.state_totals):
+        model.state_counts[i] = rng.choice(list(model.codec.vectors.values()), size=int(total)).sum(axis=0)
+    p = (model.state_alpha_0 + model.state_counts) / (model.kappa_state + model.state_totals[:, None])
+    for vector in model.codec.vectors.values():
+        likelihood = np.prod(np.where(vector, p, 1 - p), axis=1)
+        prior = rng.uniform(0.1, 1, model.cs)
+        posterior = prior / prior.sum() * likelihood**model.likelihood_weight
+        assert model.select_hidden_state(vector, prior) == posterior.argmax()
+
+
+def test_assignment_changes_without_leaking_the_target_into_prediction(embeddings):
+    def run(word):
+        np.random.seed(13)
+        model = predictor(kappa_z=2, state_distance=0)
+        model.initialize(embeddings)
+        model.learn("one")
+        result = model.handle(word)
+        return result, model.log_word_probabilities
+
+    same, same_probs = run("one")
+    other, other_probs = run("three")
+    assert same.assigned_state != other.assigned_state
+    assert same.predicted_state == other.predicted_state
+    np.testing.assert_array_equal(same_probs, other_probs)
+
+
 @pytest.mark.parametrize("invalid", [
     {"az": 4, "dz": 4}, {"kappa_z": 0}, {"temperature": 0}, {"learning_rate": np.nan},
-    {"forgetting_factor": 1.1}, {"prior_weight": -1}, {"max_contexts": 0}
+    {"forgetting_factor": 1.1}, {"prior_weight": -1}, {"max_contexts": 0},
+    {"likelihood_weight": -1}, {"likelihood_weight": np.inf}, {"likelihood_weight": np.nan},
+    {"kappa_state": 0}, {"kappa_state": np.inf},
 ])
 def test_invalid_parameters(invalid):
     with pytest.raises(ValueError):
