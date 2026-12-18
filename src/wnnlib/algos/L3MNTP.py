@@ -62,7 +62,7 @@ class L3MNTP:
 
         Args:
             cs: Number of state categories, greater than ps.
-            ps: Positive scale for constructing the cs + ps bit state belief.
+            ps: Number of categorical draws and active bits in the cs + ps bit state belief.
             alpha_s: Positive initial Dirichlet count per state.
             az: Required number of active bits in every vocabulary row.
             dz: Embedding width, greater than az.

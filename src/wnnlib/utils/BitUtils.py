@@ -62,70 +62,51 @@ class BitUtils:
 
     @staticmethod
     def belief(c, p, alpha):
-        """
-        Build a belief representation from the hyper-parameters $ \\boldsymbol{\\alpha} $.
+        """Sample a Dirichlet distribution and encode exactly p categorical draws.
 
-        Parameters:
+        Args:
             c (int): Number of categories.
-            p (int): Maximum number of hypothesis to draw.
-            alpha (float[]): Hyper-parameters $ \\boldsymbol{\\alpha} $.
-        Return:
-           (bool[]): Sparsely encoded belief $ {\\bf b} $.
-           (int[]): Pseudo-counts vector $ {\\bf pc} $.
-           (float[]): Probability distribution $ \\boldsymbol{\\pi} $.
-       """
+            p (int): Positive number of draws and active bits.
+            alpha (array-like): One positive Dirichlet parameter per category.
 
-        # ----------------------------------------------------------------------
-        # Draw the Categorical distribution $ \\boldsymbol{\\pi} $ from the Dirichlet
-        # distribution $ Dir \\left( c; \\boldsymbol{\\alpha} \\right) $.
-        # ----------------------------------------------------------------------
-        pi = np.random.dirichlet(alpha)
+        Returns:
+            tuple: A Boolean vector of length c + p, the integer multinomial
+            counts, and the sampled Dirichlet probabilities. Each category
+            contributes its count of ones followed by a zero, even for a
+            zero count. For example, counts [2, 0] encode as 1100.
+        """
+        alpha = np.asarray(alpha, dtype=float)
+        if c <= 0 or alpha.shape != (c,) or not np.all(np.isfinite(alpha) & (alpha > 0)):
+            raise ValueError("Expected one finite positive Dirichlet parameter per category.")
+        if not isinstance(p, (int, np.integer)) or p <= 0:
+            raise ValueError("The number of draws must be a positive integer.")
 
-        # ----------------------------------------------------------------------
-        # Build the pseudo-counts vector $ {\\bf pc} $.
-        # ----------------------------------------------------------------------
-        pc = np.round(p * pi)
+        # Generator handles small concentrations without normalizing all-zero
+        # gamma draws. Share the global bit generator to respect np.random.seed.
+        rng = np.random.Generator(np.random.get_bit_generator())
+        pi = rng.dirichlet(alpha)
+        pc = rng.multinomial(p, pi)
 
-        # ----------------------------------------------------------------------
-        # Build the sparsely encoded belief $ {\\bf b} $.
-        # ----------------------------------------------------------------------
-        acc = 0
-        bel = np.zeros(c + p, order='C', dtype=bool)
-        for i in np.arange(c + p):
-            if i < c:
-                acc += pc[i]
-            if acc > 0:
-                bel[i] = True
-                acc -= 1
-
+        # Each separator follows all preceding ones and one zero per prior category.
+        bel = np.ones(c + p, dtype=bool)
+        bel[np.cumsum(pc) + np.arange(c)] = False
         return bel, pc, pi
 
     @staticmethod
     def unbelief(c, p, bel):
+        """Recover the empirical frequencies of the p draws encoded by belief().
+
+        The gaps between the c zero separators recover each category's
+        count exactly. Dividing by p estimates the original probabilities.
         """
-        Build a probability distribution from the belief $ {\\bf b} $.
-
-        Parameters:
-            c (int): Number of categories.
-            p (int): Maximum number of hypothesis to draw.
-            bel (bool[]): Sparsely encoded belief $ {\\bf b} $.
-        Return:
-           (float[]): Probability distribution $ \\boldsymbol{\\pi} $.
-       """
-
-        # ----------------------------------------------------------------------
-        # Build the sparsely encoded belief $ {\\bf b} $.
-        # ----------------------------------------------------------------------
-        acc = 0
-        pi = np.zeros(c, order='C', dtype=float)
-        for i in np.arange(c + p - 1, 1, -1):
-            acc += float(bel[i])
-            if i < c and (i == 1 or not bel[i - 1]):
-                pi[i] = acc
-                acc = 0
-        pi = pi / np.sum(pi)
-
-        return pi
+        bel = np.asarray(bel)
+        if c <= 0 or p <= 0 or bel.shape != (c + p,) or not np.all((bel == 0) | (bel == 1)):
+            raise ValueError("Expected a binary belief of length c + p with positive c and p.")
+        separators = np.flatnonzero(bel == 0)
+        if separators.size != c or bel[-1]:
+            raise ValueError("Expected one zero separator after each category.")
+        counts = np.diff(separators, prepend=-1) - 1
+        return counts / p
 
 
 class TestBitUtils(unittest.TestCase):

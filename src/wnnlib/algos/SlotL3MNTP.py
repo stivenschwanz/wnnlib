@@ -57,8 +57,7 @@ class SlotL3MNTP:
 
         Args:
             cs (int): Number of hidden state categories. Must exceed ps.
-            ps (int): Positive scale for rounding sampled state probabilities
-                into counts. The resulting belief vector has cs + ps bits.
+            ps (int): Number of active bits in the cs + ps bit state belief.
             alphas (float): Positive initial pseudo-count for each state.
             az (int): Required active bits per word vector, at most dz.
                 Layer 0 recalls patterns within az // 4 Hamming distance.
@@ -66,8 +65,8 @@ class SlotL3MNTP:
                 Also contributes to the layer 1 distance threshold.
             cz (int): Number of word slots and layer 2 outputs. Must exceed pz.
             dz (int): Width of each binary embedding in bits.
-            pz (int): Positive rounding scale for the slot belief. Prediction
-                uses the sampled probabilities directly, before rounding.
+            pz (int): Number of categorical draws for the slot belief. Prediction
+                uses the sampled Dirichlet probabilities directly.
             alphaz (float): Positive initial pseudo-count for each word slot.
             test (int): Legacy selector accepting 1 or 2. Both use tau.
             delta (int): Nonnegative legacy value retained for compatibility.

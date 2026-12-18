@@ -6,6 +6,32 @@ import matplotlib.pyplot as plt
 from wnnlib.utils.BitUtils import BitUtils
 
 
+@pytest.mark.parametrize("c,p,concentration", [(32, 4, 1.0), (8, 2, 0.001), (1, 5, 1.0)])
+def test_belief_preserves_draws_and_round_trips(c, p, concentration):
+    alpha = np.full(c, concentration)
+    for _ in range(64):
+        belief, counts, probabilities = BitUtils.belief(c, p, alpha)
+        assert belief.shape == (c + p,) and belief.dtype == bool
+        assert np.issubdtype(counts.dtype, np.integer)
+        assert counts.sum() == belief.sum() == p
+        assert probabilities.sum() == pytest.approx(1)
+        expected = "".join("1" * count + "0" for count in counts)
+        assert belief.tolist() == [bit == "1" for bit in expected]
+        np.testing.assert_array_equal(BitUtils.unbelief(c, p, belief), counts / p)
+
+
+def test_unbelief_distinguishes_repeated_and_adjacent_categories():
+    np.testing.assert_array_equal(BitUtils.unbelief(4, 2, [1, 1, 0, 0, 0, 0]), [1, 0, 0, 0])
+    np.testing.assert_array_equal(BitUtils.unbelief(4, 2, [1, 0, 1, 0, 0, 0]), [0.5, 0.5, 0, 0])
+    np.testing.assert_array_equal(BitUtils.unbelief(4, 2, [0, 0, 0, 1, 1, 0]), [0, 0, 0, 1])
+
+
+@pytest.mark.parametrize("bits", [[1, 0], [0, 0, 0], [0, 0, 1], [2, 0, 0]])
+def test_unbelief_rejects_invalid_codes(bits):
+    with pytest.raises(ValueError):
+        BitUtils.unbelief(2, 1, bits)
+
+
 class TestBitUtils(unittest.TestCase):
     """
     Extends unittest.TestCase class to implement unit tests for the BitUtils class.
