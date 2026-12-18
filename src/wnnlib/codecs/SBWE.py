@@ -4,6 +4,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.special import logsumexp
 
 class SBWE():
 	"""Create and look up Sparse Binary Word Embeddings (SBWE).
@@ -17,6 +19,8 @@ class SBWE():
 	    vectors (dict[str, numpy.ndarray]): Loaded word vectors, initially empty.
 	    hdim (int or None): Width of each loaded vector, or None before load().
 	    total (int or None): Number of unique loaded words, or None before load().
+	    words (tuple): Vocabulary in matrix row order, stable until the next load.
+	    word_to_id (dict): Exact spelling to row index, including duplicate codes.
 
 	Example:
 	    codec = SBWE()
@@ -29,6 +33,9 @@ class SBWE():
 	def __init__(self):
 		"""Initialize an empty vocabulary with no encoder loaded."""
 		self.vectors = {}
+		self.words = ()
+		self.word_to_id = {}
+		self._embedding_matrix = None
 		self._words_by_code = None
 		self.hdim = None
 		self.total = None
@@ -206,6 +213,9 @@ class SBWE():
 		if not vectors:
 			raise ValueError(f"{filename}: no vectors found.")
 		self.vectors = vectors
+		self.words = tuple(vectors)
+		self.word_to_id = {word: i for i, word in enumerate(self.words)}
+		self._embedding_matrix = None
 		self._words_by_code = None
 		self.total = len(vectors)
 		self.hdim = width
@@ -213,6 +223,52 @@ class SBWE():
 			ones = sum(vector.sum() for vector in vectors.values())
 			print("Sparsity =", 100. * (1. - ones / (self.total * self.hdim)))
 			print("done loading vectors")
+
+	@property
+	def embedding_matrix(self):
+		"""Build the binary CSR matrix once per vocabulary, without a dense copy.
+
+		Rows follow words, including a separate row for each spelling of a
+		shared code. Treat the matrix and loaded vectors as read-only.
+		"""
+		if not self.vectors:
+			raise ValueError("Load a vocabulary before building the embedding matrix.")
+		if self._embedding_matrix is None:
+			indptr = np.empty(self.total + 1, dtype=np.int64)
+			indptr[0] = 0
+			for row, vector in enumerate(self.vectors.values()):
+				if not np.all((vector == 0) | (vector == 1)):
+					raise ValueError("Vocabulary scoring requires binary vectors.")
+				indptr[row + 1] = indptr[row] + np.count_nonzero(vector)
+			indices = np.empty(indptr[-1], dtype=np.int32)
+			for row, vector in enumerate(self.vectors.values()):
+				indices[indptr[row]:indptr[row + 1]] = np.flatnonzero(vector)
+			self._embedding_matrix = csr_matrix(
+				(np.ones(indices.size), indices, indptr), shape=(self.total, self.hdim)
+			)
+		return self._embedding_matrix
+
+	def score_vocabulary(self, log_odds, *, temperature=1.0, log_prior=None):
+		"""Return normalized log word probabilities in vocabulary order.
+
+		For independent Bernoulli bits the inactive-bit log likelihood is
+		common to every candidate. Sum the active log odds, optionally add
+		one log prior weight per word, then apply temperature and log-softmax.
+		"""
+		odds = np.asarray(log_odds, dtype=float)
+		if odds.shape != (self.hdim,) or not np.isfinite(odds).all():
+			raise ValueError("Expected one finite log odds value per bit.")
+		if not np.isfinite(temperature) or temperature <= 0:
+			raise ValueError("Temperature must be finite and positive.")
+		scores = self.embedding_matrix @ odds
+		if log_prior is not None:
+			prior = np.asarray(log_prior, dtype=float)
+			if prior.shape != scores.shape or not np.isfinite(prior).all():
+				raise ValueError("Expected one finite log prior weight per word.")
+			scores += prior
+		scores /= temperature
+		scores -= logsumexp(scores)
+		return scores
 
 	def _encode(self, word):
 		"""Try the exact word, then its lowercase form, returning None if absent."""
