@@ -59,7 +59,8 @@ from wnnlib.codecs.SBWE import SBWE
 
 codec = SBWE()
 codec.load("data/glove_sparse_6B_1024d.txt", binary=True)
-model = L3MNTP(cs=32, ps=4, az=51, dz=1024)
+model = L3MNTP(cs=32, ps=4, az=51, dz=1024,
+               sub_seq_len=4, context_decay=0.8, symbol_bits=51)
 model.initialize(codec)
 model.learn("the")
 step = model.handle("river")
@@ -72,6 +73,33 @@ word before updating the model. Its result contains the observed word's natural
 log probability and its surprise in nats (`step.score`). Use
 `exp(mean_surprise)` for perplexity. Each `predict` call samples a new hidden
 belief. Map absent tokens to `<unk>` before passing them to the model.
+
+#### Recent context in layer 1
+
+The [architecture diagram](figs/l3mntp_architecture.pdf) follows one
+prediction through both memories. After learning word $t$, layer 1 uses
+the last $m = \min(t, \texttt{sub\_seq\_len})$ embeddings to form the
+next context. With $\gamma$ set by `context_decay`, bit $i$ has frequency
+
+$$
+F_{t,i} = \frac{\sum_{a=0}^{m-1} \gamma^a z_{t-a,i}}
+                {\sum_{a=0}^{m-1} \gamma^a}.
+$$
+
+For the example above the weights are 1, 0.8, 0.64 and 0.512, newest first.
+The model selects the `symbol_bits` highest positive frequencies (default
+`az`). Ties favor the most recent activation and then the lowest bit index.
+During warm-up the symbol can have fewer active bits. Inspect the normalized
+frequencies and binary symbol with `model.context_frequencies` and
+`model.context_symbol`.
+
+The next layer 1 key concatenates this symbol and the updated belief.
+The state likelihood and layer 2 still use the raw word embedding.
+`context_decay=0` (default) uses only the latest word, and `1` gives
+all words in the window equal weight. The separate `forgetting_factor`
+discounts stored evidence when a memory is updated.
+
+#### Posterior state assignment
 
 L3MNTP keeps the Dirichlet state layer and learns per-context Beta–Bernoulli
 bit counts. The decoder normalizes embedding likelihoods over SBWE rows.

@@ -32,9 +32,9 @@ class TokenResult:
 class L3MNTP:
     """Learn from a stream of tokens and predict over the full SBWE vocabulary.
 
-    Layer 1 retrieves Dirichlet state pseudo-counts using the previous
-    embedding and belief. Layer 2 associates the resulting binary belief
-    with a vector of bit counts and a total observation weight. Independent
+    Layer 1 retrieves Dirichlet state pseudo-counts using a sparse symbol
+    of recent embeddings and the previous belief. Layer 2 associates the
+    resulting binary belief with bit counts and a total weight. Independent
     Beta priors give the next embedding's predictive bit probabilities.
     SBWE normalizes the resulting likelihoods over all vocabulary rows.
 
@@ -45,6 +45,9 @@ class L3MNTP:
     statistics, separate from layer 2's belief keys. After learn() or
     handle(), responsibilities holds the last assignment in state order.
 
+    For the next forecast, context_frequencies holds the exponentially
+    weighted bit frequencies and context_symbol holds the selected bits.
+    The latest raw embedding remains available as z_n.
     Each word has a stable row ID for history and scoring. Words sharing a
     code have equal embedding likelihoods, but retain separate identities.
     Only the associative context memories have capacity limits.
@@ -66,7 +69,8 @@ class L3MNTP:
                  max_contexts=4096, learning_rate=1.0, sub_seq_len=4,
                  forgetting_factor=1.0, temperature=1.0,
                  prior_weight=0.0, surprise_threshold=np.inf, likelihood_weight=1.0,
-                 kappa_state=None, top_k=1, state_temperature=1.0):
+                 kappa_state=None, top_k=1, state_temperature=1.0,
+                 context_decay=0.0, symbol_bits=None):
         """Configure the model. Call initialize() before processing words.
 
         Args:
@@ -80,8 +84,13 @@ class L3MNTP:
             observation_distance: Hamming threshold for layer 2.
             max_contexts: Maximum number of layer 2 belief patterns.
             learning_rate: Positive observation weight for both layers.
-            sub_seq_len: Number of recent word IDs retained for inspection.
-                History tuples do not determine the state index.
+            sub_seq_len: Maximum number of recent tokens in the layer 1
+                context, newest first. Repeated tokens count separately.
+            context_decay: Weight multiplier per token of age in [0, 1].
+                Zero keeps only the latest embedding (default). One weights
+                every token in the window equally.
+            symbol_bits: Maximum active bits in the layer 1 context symbol.
+                Defaults to az. Independent of the state assignment top_k.
             forgetting_factor: Fraction of evidence retained per context
                 update, in (0, 1]. A state with responsibility r retains
                 forgetting_factor ** r of its previous bit evidence.
@@ -102,8 +111,18 @@ class L3MNTP:
                 before softmax. One preserves posterior ratios. Higher
                 values spread learning more evenly across retained states.
         """
-        if not cs > ps > 0 or sub_seq_len < 2:
-            raise ValueError("Require cs > ps > 0 and sub_seq_len >= 2.")
+        if not cs > ps > 0:
+            raise ValueError("Require cs > ps > 0.")
+        if (isinstance(sub_seq_len, bool) or not isinstance(sub_seq_len, (int, np.integer))
+                or sub_seq_len < 1):
+            raise ValueError("sub_seq_len must be a positive integer.")
+        if not 0 <= context_decay <= 1:
+            raise ValueError("context_decay must be in [0, 1].")
+        if symbol_bits is None:
+            symbol_bits = az
+        if (isinstance(symbol_bits, bool) or not isinstance(symbol_bits, (int, np.integer))
+                or not 1 <= symbol_bits <= dz):
+            raise ValueError("symbol_bits must be an integer between 1 and dz.")
         if (isinstance(top_k, bool) or not isinstance(top_k, (int, np.integer))
                 or not 1 <= top_k <= cs):
             raise ValueError("top_k must be an integer between 1 and cs.")
@@ -145,6 +164,8 @@ class L3MNTP:
         self.max_contexts = max_contexts
         self.learning_rate = learning_rate
         self.sub_seq_len = sub_seq_len
+        self.context_decay = context_decay
+        self.symbol_bits = symbol_bits
         self.forgetting_factor = forgetting_factor
         self.temperature = temperature
         self.prior_weight = prior_weight
@@ -205,6 +226,8 @@ class L3MNTP:
         self.n_1 = 0
         self.z_n = np.zeros(self.dz, dtype=bool)
         self.curr_sub_seq = (None,) * self.sub_seq_len
+        self.context_frequencies = np.zeros(self.dz)
+        self.context_symbol = np.zeros(self.dz, dtype=bool)
         self.state_counts = np.zeros((self.cs, self.dz))
         self.state_totals = np.zeros(self.cs)
         self.state_alpha_0 = self.kappa_state * rates
@@ -245,8 +268,37 @@ class L3MNTP:
         self._check_vocabulary()
         return self.codec.decode(pattern)
 
+    def _advance_context(self, vector, word_id):
+        """Weight recent SBWE rows by context_decay ** age, newest at age zero.
+
+        Update the symbol only after learning the current transition, so
+        layer 1 recalls and learns with the same pre-observation key.
+        """
+        self.z_n = vector
+        self.curr_sub_seq = (word_id,) + self.curr_sub_seq[:-1]
+        if self.context_decay == 0 and self.symbol_bits == self.az:
+            self.context_frequencies[:] = vector
+            self.context_symbol[:] = vector
+            return
+
+        # Recompute from the bounded sparse window so expired bits leave no
+        # residual weight. Normalize only over observations seen so far.
+        ids = [i for i in self.curr_sub_seq if i is not None]
+        history = self.codec.embedding_matrix[ids, :]
+        weights = self.context_decay ** np.arange(len(ids))
+        counts = history.T @ weights
+        self.context_frequencies[:] = counts / weights.sum()
+
+        # CSR rows are newest first, with active bits in increasing index order.
+        # First occurrence therefore breaks ties by recency, then bit index.
+        bits, first = np.unique(history.indices, return_index=True)
+        order = np.lexsort((first, -counts[bits]))
+        selected = bits[order[:self.symbol_bits]]
+        self.context_symbol.fill(False)
+        self.context_symbol[selected] = counts[selected] > 0
+
     def _state_input(self):
-        return np.concatenate((self.z_n, self.bs_n_n_1))
+        return np.concatenate((self.context_symbol, self.bs_n_n_1))
 
     def _forecast(self, *, score_words):
         """Return the recalled state counts used for this forecast and update."""
@@ -325,7 +377,6 @@ class L3MNTP:
         """Share one observation across states, then update one belief context."""
         self.responsibilities = self.state_responsibilities(vector, alpha_s)
         self.j_n_1 = int(self.responsibilities.argmax())
-        self.curr_sub_seq = (word_id,) + self.curr_sub_seq[:-1]
         active = np.flatnonzero(vector)
         states = np.flatnonzero(self.responsibilities)
         weights = self.learning_rate * self.responsibilities
@@ -340,7 +391,7 @@ class L3MNTP:
         self.wnn_layer1.learn(self._state_input(), alpha_s)
         self.bs_n_n_1, _, _ = BitUtils.belief(self.cs, self.ps, alpha_s)
         self.wnn_layer2.update(self.bs_n_n_1, active, self.learning_rate)
-        self.z_n = vector
+        self._advance_context(vector, word_id)
         self.n_1 += 1
 
     def learn(self, word):
@@ -373,6 +424,7 @@ class L3MNTP:
 
     def memory_size(self):
         """Return used state and observation memory in MiB, excluding the vocabulary."""
-        state_bytes = self.state_counts.nbytes + self.state_totals.nbytes
+        state_bytes = (self.state_counts.nbytes + self.state_totals.nbytes
+                       + self.context_frequencies.nbytes + self.context_symbol.nbytes)
         return (self.wnn_layer1.memory_stats()[0] / 1024 + state_bytes / 1024**2,
                 self.wnn_layer2.memory_stats()[0] / 1024)

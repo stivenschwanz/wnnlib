@@ -79,6 +79,8 @@ def test_reload_and_invalid_inputs(embeddings):
     assert model.n_1 == model.wnn_layer2.size == 0
     assert model.j_n_1 is None
     assert model.responsibilities is None
+    assert not model.context_symbol.any() and not model.context_frequencies.any()
+    assert model.curr_sub_seq == (None,) * model.sub_seq_len
     assert not model.state_counts.any() and not model.state_totals.any()
     assert model.log_word_probabilities is None
     with pytest.raises(ValueError, match="width"):
@@ -89,12 +91,12 @@ def test_reload_and_invalid_inputs(embeddings):
         predictor(prior_weight=1).initialize(codec)
 
 
-@pytest.mark.parametrize("top_k", [1, 3, 8])
-def test_learn_reproduces_scored_history(embeddings, top_k):
+@pytest.mark.parametrize("top_k,decay", [(1, 0), (3, 0.8), (8, 1)])
+def test_learn_reproduces_scored_history(embeddings, top_k, decay):
     def run(score):
         np.random.seed(42)
         model = L3MNTP(cs=8, ps=3, az=2, dz=4, forgetting_factor=0.8,
-                       observation_distance=0, top_k=top_k)
+                       observation_distance=0, top_k=top_k, context_decay=decay)
         model.initialize(embeddings)
         for word in ["one", "two", "one", "three", "one", "one"]:
             if score:
@@ -106,6 +108,8 @@ def test_learn_reproduces_scored_history(embeddings, top_k):
         return model
 
     warm, online = run(False), run(True)
+    np.testing.assert_array_equal(warm.context_symbol, online.context_symbol)
+    np.testing.assert_array_equal(warm.context_frequencies, online.context_frequencies)
     np.testing.assert_array_equal(warm.bs_n_n_1, online.bs_n_n_1)
     np.testing.assert_array_equal(warm.responsibilities, online.responsibilities)
     np.testing.assert_array_equal(warm.state_counts, online.state_counts)
@@ -113,6 +117,77 @@ def test_learn_reproduces_scored_history(embeddings, top_k):
     np.testing.assert_array_equal(warm.wnn_layer2.counts, online.wnn_layer2.counts)
     np.testing.assert_array_equal(warm.wnn_layer2.frequencies, online.wnn_layer2.frequencies)
     np.testing.assert_array_equal(warm.log_word_probabilities, online.log_word_probabilities)
+
+
+@pytest.mark.parametrize("decay", [0, 0.6, 0.8, 1])
+def test_context_frequencies_match_finite_window(embeddings, decay):
+    model = predictor(context_decay=decay, sub_seq_len=3)
+    model.initialize(embeddings)
+    history = []
+    for word in ["one", "one", "three", "two", "three", "three"]:
+        model.learn(word)
+        history = [model.codec.vectors[word]] + history[:2]
+        expected = np.average(history, axis=0, weights=decay ** np.arange(len(history)))
+        np.testing.assert_allclose(model.context_frequencies, expected)
+        np.testing.assert_array_equal(model.z_n, history[0])
+        assert model.context_symbol.dtype == bool
+        assert model.context_symbol.sum() == model.az
+        if decay == 0:
+            np.testing.assert_array_equal(model.context_symbol, history[0])
+        if model.n_1 == 3:
+            # Two older "one" embeddings outweigh the latest "three" iff
+            # decay + decay**2 > 1. The actual observation remains "three".
+            winner = "one" if decay + decay**2 > 1 else "three"
+            np.testing.assert_array_equal(model.context_symbol, model.codec.vectors[winner])
+    assert model.context_frequencies[1] == 0  # "one" expired entirely.
+
+
+def test_symbol_ties_favor_recent_bits_then_lower_indices(embeddings):
+    model = predictor(context_decay=1, symbol_bits=3, top_k=2)
+    model.initialize(embeddings)
+    model.learn("one")
+    # There are only two positive frequencies during warm-up.
+    np.testing.assert_array_equal(model.context_symbol, [1, 1, 0, 0])
+    model.learn("three")
+    np.testing.assert_allclose(model.context_frequencies, 0.5)
+    np.testing.assert_array_equal(model.context_symbol, [1, 0, 1, 1])
+    assert np.count_nonzero(model.responsibilities) == 2
+
+
+def test_context_advances_only_after_learning_the_forecast_key(embeddings, monkeypatch):
+    model = predictor(context_decay=0.8, sub_seq_len=3, state_distance=0)
+    model.initialize(embeddings)
+    recalled, learned = [], []
+
+    def recall(key):
+        recalled.append(key.copy())
+        return np.ones((1, model.cs))
+
+    monkeypatch.setattr(model.wnn_layer1, "recall", recall)
+    monkeypatch.setattr(model.wnn_layer1, "learn", lambda key, _: learned.append(key.copy()))
+    for word in ["one", "one", "three"]:
+        model.learn(word)
+    np.testing.assert_array_equal(model.context_symbol, [1, 1, 0, 0])
+    np.testing.assert_array_equal(model.z_n, [0, 0, 1, 1])
+    before = model._state_input()
+    model.predict()
+    np.testing.assert_array_equal(model._state_input(), before)
+    assert model.curr_sub_seq == (2, 0, 0)
+    model.handle("three")
+    np.testing.assert_array_equal(recalled[-1], before)
+    np.testing.assert_array_equal(learned[-1], before)
+    np.testing.assert_array_equal(before[:model.dz], [1, 1, 0, 0])
+    np.testing.assert_array_equal(model._state_input()[:model.dz], [0, 0, 1, 1])
+    np.testing.assert_array_equal(model.wnn_layer2.counts[0], [2, 2, 2, 2])
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"context_decay": 0.8, "sub_seq_len": 1}])
+def test_latest_embedding_context(embeddings, kwargs):
+    model = predictor(**kwargs)
+    model.initialize(embeddings)
+    for word in ["one", "one", "three"]:
+        model.handle(word)
+        np.testing.assert_array_equal(model._state_input()[:model.dz], model.codec.vectors[word])
 
 
 @pytest.mark.parametrize("weight,expected", [(0, 1), (0.5, 1), (1, 0)])
@@ -271,6 +346,9 @@ def test_cold_softmax_is_finite_for_extreme_prior_ratios(embeddings):
     {"kappa_state": 0}, {"kappa_state": np.inf},
     {"top_k": 0}, {"top_k": 129}, {"top_k": 2.5}, {"top_k": True},
     {"state_temperature": 0}, {"state_temperature": np.nan}, {"state_temperature": np.inf},
+    {"sub_seq_len": 0}, {"sub_seq_len": 2.5}, {"sub_seq_len": True},
+    {"context_decay": -0.1}, {"context_decay": 1.1}, {"context_decay": np.nan},
+    {"symbol_bits": 0}, {"symbol_bits": 1025}, {"symbol_bits": 2.5}, {"symbol_bits": True},
 ])
 def test_invalid_parameters(invalid):
     with pytest.raises(ValueError):

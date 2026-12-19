@@ -1,5 +1,6 @@
 % Compile with XeLaTeX (TikZ, Inter, Inter Display, TeX Gyre Pagella Math).
-% Example from notebooks/l3mntp_wikitext2.ipynb, commit 85a5592.
+% Example from notebooks/l3mntp_wikitext2.ipynb. Before warm_up(), run
+% fixed.update(sub_seq_len=4, context_decay=0.8, symbol_bits=51).
 % warm_up(0.1, 6, 42, 5, top_k=2) followed by handle() on each test
 % token in order. The right-hand column shows token 27, indexed from 1.
 \documentclass[tikz,border=0pt]{standalone}
@@ -53,7 +54,7 @@
 \DeclareMathOperator{\encode}{encode}
 \begin{document}
 \begin{tikzpicture}[x=1pt,y=-1pt,every node/.style={inner sep=0,outer sep=0},line cap=round,line join=round]
-\fill[paper] (0,0) rectangle (830,1375);
+\fill[paper] (0,0) rectangle (830,1511);
 \fill[ink] (0,0) rectangle (830,225);
 \tagline{34}{23}{mint}{WNNLIB \hspace{5pt}/\hspace{5pt} MODEL ARCHITECTURE}
 \leftat{32}{63}{white}{\heavy\sz{43}L3MNTP}
@@ -74,13 +75,13 @@
 \draw[steel,line width=.7pt] (34,134)--(797,134);
 \foreach \x/\y in {141/203,302/364,466/528,628/692}
   \draw[mint,line width=1.4pt,-{Straight Barb[length=7pt,width=8pt]}] (\x,169)--(\y,169);
-\foreach \x/\label in {89/Word + belief,253/VGRAM 1 · states,415/Sampled belief,578/VGRAM 2 · bits,740/{400,001 words}}
+\foreach \x/\label in {89/Context + belief,253/VGRAM 1 · states,415/Sampled belief,578/VGRAM 2 · bits,740/{400,001 words}}
   \middleat{\x}{205}{white}{\medium\sz{13}\label}
-% A previous token and its four active belief bits.
-\draw[steelLight,line width=.9pt,rounded corners=3pt] (49,150) rectangle (129,174);
-\middleat{89}{162}{mint}{\medium\sz{13}television}
+% The weights of the four previous words, oldest to newest, and the belief.
+\foreach \h [count=\j from 0] in {12.288,15.36,19.2,24}
+  \fill[mint] (50+21*\j,174) rectangle ++(16,-\h);
 \foreach \i in {0,...,35} \fill[steel] (50+\i*2.2,180) rectangle ++(1.6,7);
-\foreach \i in {13,23,28,31} \fill[mint] (50+\i*2.2,180) rectangle ++(1.6,7);
+\foreach \i in {0,3,16,17} \fill[mint] (50+\i*2.2,180) rectangle ++(1.6,7);
 % Stacked associative memories. Dirichlet counts on the left, bit counts on the right.
 \foreach \x in {253,578}{
   \begin{scope}[shift={(\x,162)}]
@@ -102,28 +103,41 @@
 % Forecast belief in row-major order.
 \foreach \i in {0,...,35}
   \fill[steel] ({373+mod(\i,12)*7},{153+floor(\i/12)*11}) rectangle ++(5,9);
-\foreach \i in {10,18,19,27}
+\foreach \i in {17,20,24,25}
   \fill[mint] ({373+mod(\i,12)*7},{153+floor(\i/12)*11}) rectangle ++(5,9);
-\foreach \y/\word/\width in {155/the/46,168/./25.65,181/are/4}{
+\foreach \y/\word/\width in {155/the/46,168/into/3.61,181/are/2.01}{
   \rightat{726}{\y}{white}{\medium\sz{11}\word}
   \fill[mint] (733,\y-3) rectangle ++(\width,6);}
 
 \begin{scope}[shift={(0,92)}]
-\fill[cool] (581,133) rectangle (830,593);
-\fill[warm] (581,677) rectangle (830,1190);
+\fill[cool] (581,133) rectangle (830,729);
 % Forecast from the previous context.
 \tagline{34}{158}{deepteal}{PREDICT \hspace{6pt}/\hspace{6pt} USE ONLY THE PREVIOUS CONTEXT}
 \tagline{606}{158}{deepteal}{WIKITEXT-2 \hspace{4pt}/\hspace{4pt} TEST TOKEN 27}
+\step{201}{deepteal}{Weight recent embeddings}{WORD WEIGHTS}
+\captionline{225}{Use the last \(L\) words. Each step back multiplies the weight by \(\gamma\).}
+\mathline{264}{\color{deepteal}{F_i=\frac{\sum_{a=0}^{L-1}\gamma^a z_{t-1-a,i}}{\sum_{a=0}^{L-1}\gamma^a}},\qquad
+  h_{t-1,i}=\mathbf{1}\{i\in \mathrm{Top}_{B}(F)\}}
+\captionline{305}{Keep the top \(B=51\) positive frequencies. Ties favor more recent bits.}
+\foreach \w/\p [count=\j from 0] in {television/1.000,the/0.800,on/0.640,role/0.512}{
+  \leftat{606}{227+\j*21}{ink}{\medium\sz{13}\w}
+  \fill[aqua] (678,222+\j*21) rectangle ++(70*\p,10);
+  \rightat{797}{227+\j*21}{ink}{\medium\sz{13}\p}}
+\leftat{606}{310}{deepteal}{\medium\sz{12}4 words · \(\gamma = 0.8\)}
+\guide{321}
+\arrowdown{aqua}{201}{337}
+\begin{scope}[shift={(0,136)}]
+\fill[warm] (581,677) rectangle (830,1190);
 \arrowdown{aqua}{201}{329}
 \arrowdown{aqua}{329}{456}
 \arrowdown{aqua}{456}{595}
-\step{201}{deepteal}{Recall the state prior}{PREVIOUS WORD}
+\step{201}{deepteal}{Recall the state prior}{CONTEXT SYMBOL}
 \captionline{227}{Layer 1 uses Hamming distance to retrieve Dirichlet counts \(\alpha\).}
-\mathline{257}{x_t=[z_{t-1},b^+_{t-1}],\qquad \color{deepteal}{\alpha=M_1(x_t)}}
+\mathline{257}{x_t=[h_{t-1},b^+_{t-1}],\qquad \color{deepteal}{\alpha=M_1(x_t)}}
 \mathline{285}{\pi\sim\Dir(\alpha),\quad m\sim\Mult(p_s,\pi),\quad b^-_t=\encode(m)}
-\leftat{606}{227}{ink}{\heading\sz{22}“television”}
-\leftat{606}{253}{muted}{\sz{13}32 states, 4 sampled draws}
-\bits{606}{268}{aqua}{10,18,19,27}
+\leftat{606}{227}{ink}{\heading\sz{19}51 of 1,024 bits}
+\leftat{606}{253}{muted}{\sz{13}34 shared with “television”}
+\bits{606}{268}{aqua}{17,20,24,25}
 \leftat{606}{296}{deepteal}{\medium\sz{12}Forecast belief \(\,b^-_t\) · 36 bits}
 \guide{309}
 
@@ -132,20 +146,20 @@
 \mathline{396}{(C,N)=M_2(b^-_t),\qquad\color{deepteal}{q_i=\frac{C_i+\kappa_z(51/1024)}{N+\kappa_z}}}
 \captionline{429}{The Beta–Bernoulli model smooths each bit using prior weight \(\kappa_z\).}
 % The first 40 posterior bit probabilities, in bit-index order.
-\foreach \q [count=\j from 0] in {.025,.025,.056,.025,.025,.184,.025,.025,.025,.025,.025,.025,.025,.025,.025,.025,.025,.025,.085,.025,.025,.025,.025,.025,.025,.027,.051,.025,.025,.064,.025,.157,.043,.025,.025,.191,.025,.223,.301,.025}
+\foreach \q [count=\j from 0] in {.030,.030,.039,.030,.030,.174,.030,.030,.030,.030,.030,.030,.030,.030,.030,.030,.030,.030,.102,.030,.030,.030,.030,.030,.030,.030,.038,.030,.030,.041,.030,.161,.034,.030,.030,.174,.030,.182,.299,.030}
   \fill[aqua] (606+4.8*\j,391) rectangle ++(3.7,-160*\q);
 \draw[deepteal!40!white] (606,392)--(797,392);
 \leftat{606}{408}{muted}{\sz{12}First 40 of 1,024 probabilities}
-\leftat{606}{428}{deepteal}{\medium\sz{13}Peak across all bits · 45.9\%}
+\leftat{606}{428}{deepteal}{\medium\sz{13}Peak across all bits · 41.2\%}
 \guide{443}
 
 \step{465}{deepteal}{Rank every word}{TOP PREDICTIONS}
 \captionline{490}{Sum log odds over active bits in row \(E_w\) of the embedding matrix.}
 \mathline{529}{\ell_w=\sum_{i:E_{wi}=1}\log\frac{q_i}{1-q_i}+\xi\log(1+f_w)}
 \mathline{569}{\color{deepteal}{P_t=\softmax(\ell/T)}\color{ink},\qquad \hat w_t=\arg\max_w P_t(w)}
-\foreach \w/\p/\c [count=\j from 0] in {the/27.96/aqua,./15.59/steel,are/2.43/steel,into/2.37/steel}{
+\foreach \w/\p/\c [count=\j from 0] in {the/64.70/aqua,into/5.07/steel,are/2.82/steel,a/2.59/steel}{
   \leftat{606}{492+\j*24}{ink}{\medium\sz{13}\w}
-  \fill[\c] (643,487+\j*24) rectangle ++(\p*3.12,10);
+  \fill[\c] (643,487+\j*24) rectangle ++(\p*1.35,10);
   \rightat{797}{492+\j*24}{ink}{\medium\sz{13}\p\%}}
 
 % The prediction has already been made. Score the observed word before any update.
@@ -158,9 +172,9 @@
 \leftat{315}{647}{peach}{\sz{17}\(z_t=E_{w_t}\)}
 \draw[steel,line width=1pt] (442,612)--(442,660);
 \tagline{465}{616}{mint}{PROBABILITY}
-\leftat{465}{647}{white}{\sz{16}\(P_t(w_t)=0.0527\%\)}
+\leftat{465}{647}{white}{\sz{16}\(P_t(w_t)=0.00258\%\)}
 \tagline{625}{616}{mint}{SURPRISE}
-\leftat{625}{647}{white}{\sz{16}\(-\log P_t(w_t)=7.55\) nats}
+\leftat{625}{647}{white}{\sz{16}\(-\log P_t(w_t)=10.57\) nats}
 
 % Posterior assignment is separate from the sampled belief used for prediction.
 \tagline{34}{702}{rust}{LEARN \hspace{6pt}/\hspace{6pt} USE THE OBSERVED WORD}
@@ -171,7 +185,7 @@
 \captionline{771}{Each state \(j\) has its own bit counts \(D_j\) and total weight \(H_j\).}
 \mathline{810}{p_{ji}=\frac{D_{ji}+\kappa_s\mu_i}{H_j+\kappa_s}\quad \text{\sz{13}\color{muted}Here \(\mu_i\) is the smoothed training rate for bit \(i\).}}
 \leftat{66}{854}{rust}{\sz{17}\(\displaystyle s_j=\log\alpha_j+\lambda\sum_i\big[z_{ti}\log p_{ji}+(1-z_{ti})\log(1-p_{ji})\big]\)}
-\foreach \state/\score/\colorcode [count=\j from 0] in {8/89.152/rust,13/89.591/rust,4/102.386/muted,5/102.711/muted}{
+\foreach \state/\score/\colorcode [count=\j from 0] in {8/90.803/rust,13/90.803/rust,4/102.430/muted,5/102.430/muted}{
   \ifnum\j<2 \fill[peach!40!white] (599,762+\j*27) rectangle (805,785+\j*27);\fi
   \leftat{606}{774+\j*27}{\colorcode}{\medium\sz{14}State \state}
   \rightat{797}{774+\j*27}{\colorcode}{\medium\sz{14}−\score}}
@@ -183,10 +197,10 @@
 \captionline{1006}{The default \(k=1\) gives MAP. Here \(k=32\) would use the full posterior.}
 \leftat{606}{930}{rust}{\medium\sz{14}State 8}
 \rightat{797}{930}{ink}{\medium\sz{14}State 13}
-\fill[orange] (606,945) rectangle ++(116.13,22);
-\fill[steel] (722.13,945) rectangle (797,967);
-\leftat{606}{985}{rust}{\heading\sz{20}60.8\%}
-\rightat{797}{985}{ink}{\heading\sz{20}39.2\%}
+\fill[orange] (606,945) rectangle ++(95.5,22);
+\fill[steel] (701.5,945) rectangle (797,967);
+\leftat{606}{985}{rust}{\heading\sz{20}50.0\%}
+\rightat{797}{985}{ink}{\heading\sz{20}50.0\%}
 \leftat{606}{1007}{muted}{\sz{12}All other states · 0\%}
 \guide{1021}
 
@@ -195,10 +209,10 @@
 \leftat{66}{1100}{rust}{\sz{17}\(\displaystyle M_1(x_t)\gets \alpha+\eta r,\quad (D_j,H_j)\gets\rho^{r_j}(D_j,H_j)+\eta r_j(z_t,1)\)}
 \captionline{1131}{Resample \(b^+_t\) from the updated counts. Layer 2 learns once at this key.}
 \mathline{1163}{(C,N)_{b^+_t}\gets \rho(C,N)_{b^+_t}+\eta(z_t,1)}
-\bits{606}{1060}{orange}{3,4,15,21}
-\leftat{606}{1092}{muted}{\sz{13}Carry the word and belief}
-\leftat{606}{1111}{muted}{\sz{13}into the next prediction.}
-\leftat{606}{1146}{rust}{\sz{18}\(\displaystyle x_{t+1}=[z_t,b_t^+]\)}
+\bits{606}{1060}{orange}{3,9,24,32}
+\leftat{606}{1092}{muted}{\sz{13}Slide the window. Add “series”}
+\leftat{606}{1111}{muted}{\sz{13}and drop “role” to form \(h_t\).}
+\leftat{606}{1146}{rust}{\sz{18}\(\displaystyle x_{t+1}=[h_t,b_t^+]\)}
 \draw[orange,line width=1.8pt,-{Stealth[length=6pt]}] (771,1150)--(781,1150) arc[start angle=-90,end angle=90,radius=7pt] --(770,1136);
 
 % Parameters are those used in the traced WikiText-2 run.
@@ -206,6 +220,7 @@
 \leftat{34}{1212}{white}{\sz{12}\textcolor{mint}{\textbf{Forecast}}\quad \(p_s=4\) draws \enspace·\enspace \(\kappa_z=100\) \enspace·\enspace \(T=2\) word temperature \enspace·\enspace \(f_w\) training frequency \enspace·\enspace \(\xi=1\) prior weight}
 \leftat{34}{1237}{white}{\sz{12}\textcolor{peach}{\textbf{Learning}}\quad \(\kappa_s=5\) \enspace·\enspace \(\lambda=1\) likelihood weight \enspace·\enspace \(\tau=1\) state temperature \enspace·\enspace \(\eta=1\) step size \enspace·\enspace \(\rho=0.99\) retention}
 \leftat{34}{1262}{white}{\sz{12}\textcolor{steelLight}{\textbf{Example}}\quad WikiText-2 v1 \enspace·\enspace 1,000 training tokens \enspace·\enspace seed 42 \enspace·\enspace 32 states \enspace·\enspace initial \(\alpha_j=0.1\) \enspace·\enspace layer 2 radius 6}
+\end{scope}
 \end{scope}
 \end{tikzpicture}
 \end{document}
