@@ -44,6 +44,22 @@ def test_forecast_precedes_learning_and_generalizes(embeddings):
     assert all(size > 0 for size in model.memory_size())
 
 
+@pytest.mark.parametrize("radius, expected", [(0, 0.0), (12, 1.5)])
+def test_recalled_state_weight_excludes_prior_and_current_token(embeddings, radius, expected):
+    # The first key has an empty word context. Only the wide radius can
+    # match it after the first word, while layer 2 always matches here.
+    model = predictor(state_distance=radius, alpha_s=0.1, top_k=2, learning_rate=1.5)
+    model.initialize(embeddings)
+    assert model.recalled_state_weight is None
+    model.learn("one")
+    assert model.recalled_state_weight == 0
+    model.handle("two")
+    assert model.recalled_state_weight == pytest.approx(expected)
+    assert model.recalled_context_weight == pytest.approx(1.5)
+    model.initialize(embeddings)
+    assert model.recalled_state_weight is None
+
+
 def test_stable_ids_and_prior_for_duplicate_codes(embeddings):
     codec = SBWE()
     codec.load(embeddings, binary=True)

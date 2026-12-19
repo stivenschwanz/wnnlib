@@ -37,8 +37,11 @@ class L3MNTP:
     resulting binary belief with bit counts and a total weight. Independent
     Beta priors give the next embedding's predictive bit probabilities.
     SBWE normalizes the resulting likelihoods over all vocabulary rows.
-    After a forecast, recalled_context_weight is the observation weight
-    retrieved from layer 2 before learning. A miss returns zero.
+    After a forecast, recalled_state_weight sums the transition counts
+    retrieved above the layer 1 prior across all state nodes. The nodes
+    may match different keys. recalled_context_weight is the observation
+    weight retrieved from layer 2. Both are measured before learning and
+    are zero when the corresponding memory misses.
 
     After scoring a word, distribute its weight across the top_k states
     by posterior probability. The default top_k=1 gives maximum a
@@ -243,6 +246,7 @@ class L3MNTP:
         prior[0] += self.learning_rate
         self.bs_n_n_1, _, _ = BitUtils.belief(self.cs, self.ps, prior)
         self.pis_n_1_n = None
+        self.recalled_state_weight = None
         self.recalled_context_weight = None
         self.bit_probabilities = None
         self.log_word_probabilities = None
@@ -306,6 +310,7 @@ class L3MNTP:
     def _forecast(self, *, score_words):
         """Return the recalled state counts used for this forecast and update."""
         alpha_s = self.wnn_layer1.recall(self._state_input())[0]
+        self.recalled_state_weight = float((alpha_s - self.alpha_s_0).sum())
         belief, _, self.pis_n_1_n = BitUtils.belief(self.cs, self.ps, alpha_s)
         counts, total = self.wnn_layer2.recall(belief)
         self.recalled_context_weight = total
