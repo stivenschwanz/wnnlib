@@ -37,11 +37,11 @@ class L3MNTP:
     resulting binary belief with bit counts and a total weight. Independent
     Beta priors give the next embedding's predictive bit probabilities.
     SBWE normalizes the resulting likelihoods over all vocabulary rows.
-    After a forecast, recalled_state_weight sums the transition counts
-    retrieved above the layer 1 prior across all state nodes. The nodes
-    may match different keys. recalled_context_weight is the observation
-    weight retrieved from layer 2. Both are measured before learning and
-    are zero when the corresponding memory misses.
+    After a forecast, recalled_state_weights holds the transition counts
+    above the prior for each layer 1 node. Nodes may match different keys.
+    Their counts sum to recalled_state_weight. The observation weight
+    retrieved from layer 2 is recalled_context_weight. These values are
+    measured before learning and are zero on a miss.
 
     After scoring a word, distribute its weight across the top_k states
     by posterior probability. The default top_k=1 gives maximum a
@@ -75,7 +75,7 @@ class L3MNTP:
                  forgetting_factor=1.0, temperature=1.0,
                  prior_weight=0.0, surprise_threshold=np.inf, likelihood_weight=1.0,
                  kappa_state=None, top_k=1, state_temperature=1.0,
-                 context_decay=0.0, symbol_bits=None):
+                 context_decay=0.0, symbol_bits=None, learn_initial_transition=True):
         """Configure the model. Call initialize() before processing words.
 
         Args:
@@ -86,6 +86,9 @@ class L3MNTP:
             dz: Embedding width, greater than az.
             kappa_z: Prior evidence per bit. The prior mean is az / dz.
             state_distance: Hamming threshold for layer 1.
+            learn_initial_transition: Store a layer 1 transition from the
+                initial empty word context. If False, the first token still
+                updates the state evidence, belief, layer 2 and word history.
             observation_distance: Hamming threshold for layer 2.
             max_contexts: Maximum number of layer 2 belief patterns.
             learning_rate: Positive observation weight for both layers.
@@ -118,6 +121,8 @@ class L3MNTP:
         """
         if not cs > ps > 0:
             raise ValueError("Require cs > ps > 0.")
+        if not isinstance(learn_initial_transition, (bool, np.bool_)):
+            raise ValueError("learn_initial_transition must be a boolean.")
         if (isinstance(sub_seq_len, bool) or not isinstance(sub_seq_len, (int, np.integer))
                 or sub_seq_len < 1):
             raise ValueError("sub_seq_len must be a positive integer.")
@@ -165,6 +170,7 @@ class L3MNTP:
         self.alpha_z_0 = kappa_z * (az / dz)
         self.beta_z_0 = kappa_z * (1 - az / dz)
         self.state_distance = state_distance
+        self.learn_initial_transition = learn_initial_transition
         self.observation_distance = observation_distance
         self.max_contexts = max_contexts
         self.learning_rate = learning_rate
@@ -246,6 +252,7 @@ class L3MNTP:
         prior[0] += self.learning_rate
         self.bs_n_n_1, _, _ = BitUtils.belief(self.cs, self.ps, prior)
         self.pis_n_1_n = None
+        self.recalled_state_weights = None
         self.recalled_state_weight = None
         self.recalled_context_weight = None
         self.bit_probabilities = None
@@ -310,7 +317,8 @@ class L3MNTP:
     def _forecast(self, *, score_words):
         """Return the recalled state counts used for this forecast and update."""
         alpha_s = self.wnn_layer1.recall(self._state_input())[0]
-        self.recalled_state_weight = float((alpha_s - self.alpha_s_0).sum())
+        self.recalled_state_weights = alpha_s - self.alpha_s_0
+        self.recalled_state_weight = float(self.recalled_state_weights.sum())
         belief, _, self.pis_n_1_n = BitUtils.belief(self.cs, self.ps, alpha_s)
         counts, total = self.wnn_layer2.recall(belief)
         self.recalled_context_weight = total
@@ -397,7 +405,8 @@ class L3MNTP:
         self.state_totals += weights
 
         alpha_s += weights
-        self.wnn_layer1.learn(self._state_input(), alpha_s)
+        if self.learn_initial_transition or self.n_1 > 0:
+            self.wnn_layer1.learn(self._state_input(), alpha_s)
         self.bs_n_n_1, _, _ = BitUtils.belief(self.cs, self.ps, alpha_s)
         self.wnn_layer2.update(self.bs_n_n_1, active, self.learning_rate)
         self._advance_context(vector, word_id)

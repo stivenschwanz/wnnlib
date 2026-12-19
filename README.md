@@ -99,6 +99,15 @@ The state likelihood and layer 2 still use the raw word embedding.
 all words in the window equal weight. The separate `forgetting_factor`
 discounts stored evidence when a memory is updated.
 
+By default layer 1 stores a transition from the empty word history to
+the first token. Set `learn_initial_transition=False` to start storing
+transitions at the second token. The first token still updates the state
+counts, sampled belief, observation memory and word history. This option
+matters at large Hamming radii. Every subsequent key is within
+`symbol_bits + 2 * ps` bits of the initial key. After each forecast,
+`model.recalled_state_weights` shows the evidence above the prior for
+each state, measured before the current token is learned.
+
 #### Posterior state assignment
 
 L3MNTP keeps the Dirichlet state layer and learns per-context Beta–Bernoulli

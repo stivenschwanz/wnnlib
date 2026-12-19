@@ -51,13 +51,52 @@ def test_recalled_state_weight_excludes_prior_and_current_token(embeddings, radi
     model = predictor(state_distance=radius, alpha_s=0.1, top_k=2, learning_rate=1.5)
     model.initialize(embeddings)
     assert model.recalled_state_weight is None
+    assert model.recalled_state_weights is None
     model.learn("one")
     assert model.recalled_state_weight == 0
+    first_weights = model.learning_rate * model.responsibilities
     model.handle("two")
     assert model.recalled_state_weight == pytest.approx(expected)
+    np.testing.assert_allclose(model.recalled_state_weights, first_weights if radius else 0)
     assert model.recalled_context_weight == pytest.approx(1.5)
     model.initialize(embeddings)
     assert model.recalled_state_weight is None
+    assert model.recalled_state_weights is None
+
+
+@pytest.mark.parametrize("method", ["learn", "handle"])
+def test_skip_initial_transition_only_skips_first_layer_write(embeddings, method):
+    def start(keep):
+        np.random.seed(42)
+        model = predictor(state_distance=12, top_k=2, learn_initial_transition=keep)
+        model.initialize(embeddings)
+        model.predict()  # Forecasting alone does not advance the word history.
+        getattr(model, method)("one")
+        return model
+
+    control, skip = start(True), start(False)
+    assert control.n_1 == skip.n_1 == 1
+    assert sum(node.num_valid_pairs for node in control.wnn_layer1.nodes.flat) == 2
+    assert all(node.num_valid_pairs == 0 for node in skip.wnn_layer1.nodes.flat)
+    assert skip.curr_sub_seq == control.curr_sub_seq
+    for name in ("context_symbol", "state_counts", "state_totals", "responsibilities", "bs_n_n_1"):
+        np.testing.assert_array_equal(getattr(skip, name), getattr(control, name))
+    assert skip.wnn_layer2.size == control.wnn_layer2.size == 1
+    np.testing.assert_array_equal(skip.wnn_layer2.counts[0], control.wnn_layer2.counts[0])
+
+    skip.handle("two")
+    assert skip.recalled_state_weight == 0
+    assert skip.recalled_context_weight == 1
+    skip.predict()
+    assert skip.recalled_state_weight == pytest.approx(1)
+    skip.initialize(embeddings)
+    skip.learn("three")
+    assert all(node.num_valid_pairs == 0 for node in skip.wnn_layer1.nodes.flat)
+
+
+def test_initial_transition_requires_boolean():
+    with pytest.raises(ValueError, match="learn_initial_transition"):
+        predictor(learn_initial_transition="false")
 
 
 def test_stable_ids_and_prior_for_duplicate_codes(embeddings):
