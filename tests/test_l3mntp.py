@@ -20,12 +20,15 @@ def predictor(**kwargs):
 def test_forecast_precedes_learning_and_generalizes(embeddings):
     model = predictor(kappa_z=2, surprise_threshold=1, max_contexts=1)
     model.initialize(embeddings)
+    assert model.recalled_context_weight is None
     first = model.handle("ONE")
+    assert model.recalled_context_weight == 0
     assert first.observed_id == 0
     assert first.log_probability == pytest.approx(-np.log(4))
     assert first.anomaly and first.score == pytest.approx(np.log(4))
     np.testing.assert_allclose(model.bit_probabilities, 0.5)
     second = model.handle("two")
+    assert model.recalled_context_weight == 1
     # Only "one" has been learned. Each shared bit multiplies likelihood by 4.
     np.testing.assert_allclose(model.bit_probabilities, np.array([2, 2, 1, 1]) / 3)
     np.testing.assert_allclose(np.exp(model.log_word_probabilities), np.array([16, 4, 1, 1]) / 22)
