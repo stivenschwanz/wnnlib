@@ -1,0 +1,211 @@
+% Compile with XeLaTeX (TikZ, Inter, Inter Display, TeX Gyre Pagella Math).
+% Example from notebooks/l3mntp_wikitext2.ipynb, commit 85a5592.
+% warm_up(0.1, 6, 42, 5, top_k=2) followed by handle() on each test
+% token in order. The right-hand column shows token 27, indexed from 1.
+\documentclass[tikz,border=0pt]{standalone}
+\usepackage{amsmath,fontspec,unicode-math}
+\usetikzlibrary{arrows.meta}
+\setmainfont{Inter}
+\newfontfamily\heading{Inter Display}[UprightFont={Inter Display Bold}]
+\newfontfamily\heavy{Inter Display}[UprightFont={Inter Display ExtraBold}]
+\newfontfamily\medium{Inter}[UprightFont={Inter Medium}]
+\newfontfamily\capfont{Inter}[UprightFont={Inter Bold},LetterSpace=7]
+\setmathfont{TeX Gyre Pagella Math}
+
+\definecolor{ink}{HTML}{102A40}
+\definecolor{muted}{HTML}{435C70}
+\definecolor{rule}{HTML}{CADCE0}
+\definecolor{paper}{HTML}{FCFDFD}
+\definecolor{aqua}{HTML}{007E75}
+\definecolor{deepteal}{HTML}{00685F}
+\definecolor{mint}{HTML}{77E9D0}
+\definecolor{cool}{HTML}{E8F6F3}
+\definecolor{orange}{HTML}{C44C1C}
+\definecolor{rust}{HTML}{983612}
+\definecolor{peach}{HTML}{FFB478}
+\definecolor{warm}{HTML}{FFF2E9}
+\definecolor{steel}{HTML}{42637A}
+\definecolor{steelLight}{HTML}{B8CBD4}
+
+\newcommand{\sz}[1]{\fontsize{#1}{\fpeval{1.2*#1}}\selectfont}
+\newcommand{\leftat}[4]{\node[anchor=west,text=#3] at (#1,#2) {#4};}
+\newcommand{\rightat}[4]{\node[anchor=east,text=#3] at (#1,#2) {#4};}
+\newcommand{\middleat}[4]{\node[anchor=center,text=#3] at (#1,#2) {#4};}
+\newcommand{\tagline}[4]{\leftat{#1}{#2}{#3}{\capfont\sz{11}#4}}
+\newcommand{\captionline}[2]{\leftat{66}{#1}{muted}{\sz{14}#2}}
+\newcommand{\mathline}[2]{\leftat{66}{#1}{ink}{\sz{18}$\displaystyle #2$}}
+\newcommand{\step}[4]{%
+  \fill[#2] (35,#1) circle[radius=4.3pt];
+  \leftat{66}{#1}{ink}{\heading\sz{21}#3}
+  \tagline{606}{#1}{#2}{#4}}
+\newcommand{\guide}[1]{\draw[rule,line width=.7pt] (66,#1)--(797,#1);}
+\newcommand{\bits}[4]{%
+  \begin{scope}[shift={(#1,#2)}]
+    \foreach \j in {0,...,35} \fill[#3!19!white] (\j*5.3,0) rectangle ++(4.3,15);
+    \foreach \j in {#4} \fill[#3] (\j*5.3,0) rectangle ++(4.3,15);
+  \end{scope}}
+\newcommand{\arrowdown}[3]{%
+  \draw[#1!60!white,line width=1.4pt,-{Stealth[length=7pt,width=7pt]}]
+    (35,#2+10)--(35,#3-11);}
+\DeclareMathOperator{\Dir}{Dir}
+\DeclareMathOperator{\Mult}{Mult}
+\DeclareMathOperator{\softmax}{softmax}
+\DeclareMathOperator{\encode}{encode}
+\begin{document}
+\begin{tikzpicture}[x=1pt,y=-1pt,every node/.style={inner sep=0,outer sep=0},line cap=round,line join=round]
+\fill[paper] (0,0) rectangle (830,1375);
+\fill[ink] (0,0) rectangle (830,225);
+\tagline{34}{23}{mint}{WNNLIB \hspace{5pt}/\hspace{5pt} MODEL ARCHITECTURE}
+\leftat{32}{63}{white}{\heavy\sz{43}L3MNTP}
+\draw[steel,line width=1.6pt] (239,46)--(239,81);
+\leftat{259}{66}{white}{\heading\sz{26}Online next-word prediction}
+\leftat{34}{105}{white}{\sz{14}Sparse Binary Word Embeddings (SBWE) represent each word with 51 active bits out of 1,024.}
+
+% The actual SBWE row for "series", from glove_sparse_6B_1024d.txt.
+\begin{scope}[shift={(708,11)}]
+  \foreach \j in {0,...,31}
+    \draw[steel,line width=1.7pt,dash pattern=on 1.7pt off 1.1pt,line cap=butt] (0,\j*2.8)--(89,\j*2.8);
+  \foreach \j in {18,31,35,37,44,76,81,93,146,222,249,297,328,329,343,354,391,406,430,464,469,494,517,523,546,552,554,557,644,650,662,667,671,673,690,705,707,720,736,752,789,808,846,857,900,922,974,976,984,1014,1020}{
+    \fill[mint] ({mod(\j,32)*2.8+.85},{floor(\j/32)*2.8}) circle[radius=1.4pt];}
+\end{scope}
+\middleat{753}{115}{mint}{\medium\sz{12}“series”}
+
+% Signal path. The two VGRAMs are keyed by different binary vectors.
+\draw[steel,line width=.7pt] (34,134)--(797,134);
+\foreach \x/\y in {141/203,302/364,466/528,628/692}
+  \draw[mint,line width=1.4pt,-{Straight Barb[length=7pt,width=8pt]}] (\x,169)--(\y,169);
+\foreach \x/\label in {89/Word + belief,253/VGRAM 1 · states,415/Sampled belief,578/VGRAM 2 · bits,740/{400,001 words}}
+  \middleat{\x}{205}{white}{\medium\sz{13}\label}
+% A previous token and its four active belief bits.
+\draw[steelLight,line width=.9pt,rounded corners=3pt] (49,150) rectangle (129,174);
+\middleat{89}{162}{mint}{\medium\sz{13}television}
+\foreach \i in {0,...,35} \fill[steel] (50+\i*2.2,180) rectangle ++(1.6,7);
+\foreach \i in {13,23,28,31} \fill[mint] (50+\i*2.2,180) rectangle ++(1.6,7);
+% Stacked associative memories. Dirichlet counts on the left, bit counts on the right.
+\foreach \x in {253,578}{
+  \begin{scope}[shift={(\x,162)}]
+    \foreach \j in {12,6,0}
+      \draw[fill=ink,draw=steelLight,line width=.9pt]
+        (-38,\j+3)--(-17,\j-13)--(38,\j-4)--(17,\j+12)--cycle;
+    \begin{scope}[cm={1,.16,-.9,.7,(0,0)}]
+      \ifnum\x=253
+        \foreach \i in {0,1,2}
+          \fill[steelLight] (-21,-7+5*\i) rectangle ++(11,2.2);
+        \foreach \i/\width in {0/22,1/11,2/28}
+          \fill[mint] (-5,-7+5*\i) rectangle ++(\width,2.2);
+      \else
+        \foreach \h [count=\i from 0] in {3,7,9,5,12,5,7,5,10,8}
+          \fill[mint] (-22+4.6*\i,6) rectangle ++(3.3,-\h);
+      \fi
+    \end{scope}
+  \end{scope}}
+% Forecast belief in row-major order.
+\foreach \i in {0,...,35}
+  \fill[steel] ({373+mod(\i,12)*7},{153+floor(\i/12)*11}) rectangle ++(5,9);
+\foreach \i in {10,18,19,27}
+  \fill[mint] ({373+mod(\i,12)*7},{153+floor(\i/12)*11}) rectangle ++(5,9);
+\foreach \y/\word/\width in {155/the/46,168/./25.65,181/are/4}{
+  \rightat{726}{\y}{white}{\medium\sz{11}\word}
+  \fill[mint] (733,\y-3) rectangle ++(\width,6);}
+
+\begin{scope}[shift={(0,92)}]
+\fill[cool] (581,133) rectangle (830,593);
+\fill[warm] (581,677) rectangle (830,1190);
+% Forecast from the previous context.
+\tagline{34}{158}{deepteal}{PREDICT \hspace{6pt}/\hspace{6pt} USE ONLY THE PREVIOUS CONTEXT}
+\tagline{606}{158}{deepteal}{WIKITEXT-2 \hspace{4pt}/\hspace{4pt} TEST TOKEN 27}
+\arrowdown{aqua}{201}{329}
+\arrowdown{aqua}{329}{456}
+\arrowdown{aqua}{456}{595}
+\step{201}{deepteal}{Recall the state prior}{PREVIOUS WORD}
+\captionline{227}{Layer 1 uses Hamming distance to retrieve Dirichlet counts \(\alpha\).}
+\mathline{257}{x_t=[z_{t-1},b^+_{t-1}],\qquad \color{deepteal}{\alpha=M_1(x_t)}}
+\mathline{285}{\pi\sim\Dir(\alpha),\quad m\sim\Mult(p_s,\pi),\quad b^-_t=\encode(m)}
+\leftat{606}{227}{ink}{\heading\sz{22}“television”}
+\leftat{606}{253}{muted}{\sz{13}32 states, 4 sampled draws}
+\bits{606}{268}{aqua}{10,18,19,27}
+\leftat{606}{296}{deepteal}{\medium\sz{12}Forecast belief \(\,b^-_t\) · 36 bits}
+\guide{309}
+
+\step{329}{deepteal}{Estimate bit probabilities}{PREDICTED BITS}
+\captionline{355}{Layer 2 retrieves bit counts \(C\) and total weight \(N\) for this belief.}
+\mathline{396}{(C,N)=M_2(b^-_t),\qquad\color{deepteal}{q_i=\frac{C_i+\kappa_z(51/1024)}{N+\kappa_z}}}
+\captionline{429}{The Beta–Bernoulli model smooths each bit using prior weight \(\kappa_z\).}
+% The first 40 posterior bit probabilities, in bit-index order.
+\foreach \q [count=\j from 0] in {.025,.025,.056,.025,.025,.184,.025,.025,.025,.025,.025,.025,.025,.025,.025,.025,.025,.025,.085,.025,.025,.025,.025,.025,.025,.027,.051,.025,.025,.064,.025,.157,.043,.025,.025,.191,.025,.223,.301,.025}
+  \fill[aqua] (606+4.8*\j,391) rectangle ++(3.7,-160*\q);
+\draw[deepteal!40!white] (606,392)--(797,392);
+\leftat{606}{408}{muted}{\sz{12}First 40 of 1,024 probabilities}
+\leftat{606}{428}{deepteal}{\medium\sz{13}Peak across all bits · 45.9\%}
+\guide{443}
+
+\step{465}{deepteal}{Rank every word}{TOP PREDICTIONS}
+\captionline{490}{Sum log odds over active bits in row \(E_w\) of the embedding matrix.}
+\mathline{529}{\ell_w=\sum_{i:E_{wi}=1}\log\frac{q_i}{1-q_i}+\xi\log(1+f_w)}
+\mathline{569}{\color{deepteal}{P_t=\softmax(\ell/T)}\color{ink},\qquad \hat w_t=\arg\max_w P_t(w)}
+\foreach \w/\p/\c [count=\j from 0] in {the/27.96/aqua,./15.59/steel,are/2.43/steel,into/2.37/steel}{
+  \leftat{606}{492+\j*24}{ink}{\medium\sz{13}\w}
+  \fill[\c] (643,487+\j*24) rectangle ++(\p*3.12,10);
+  \rightat{797}{492+\j*24}{ink}{\medium\sz{13}\p\%}}
+
+% The prediction has already been made. Score the observed word before any update.
+\fill[ink] (0,593) rectangle (830,677);
+\tagline{34}{616}{mint}{MODEL PREDICTION}
+\leftat{34}{647}{white}{\heading\sz{22}“the”}
+\draw[steel,line width=1pt] (193,612)--(193,660);
+\tagline{219}{616}{peach}{OBSERVED WORD}
+\leftat{219}{647}{white}{\heading\sz{22}“series”}
+\leftat{315}{647}{peach}{\sz{17}\(z_t=E_{w_t}\)}
+\draw[steel,line width=1pt] (442,612)--(442,660);
+\tagline{465}{616}{mint}{PROBABILITY}
+\leftat{465}{647}{white}{\sz{16}\(P_t(w_t)=0.0527\%\)}
+\tagline{625}{616}{mint}{SURPRISE}
+\leftat{625}{647}{white}{\sz{16}\(-\log P_t(w_t)=7.55\) nats}
+
+% Posterior assignment is separate from the sampled belief used for prediction.
+\tagline{34}{702}{rust}{LEARN \hspace{6pt}/\hspace{6pt} USE THE OBSERVED WORD}
+\tagline{606}{702}{rust}{EXAMPLE \hspace{4pt}/\hspace{4pt} TOP K = 2}
+\arrowdown{orange}{744}{898}
+\arrowdown{orange}{898}{1043}
+\step{744}{rust}{Score each hidden state}{TOP FOUR LOG SCORES}
+\captionline{771}{Each state \(j\) has its own bit counts \(D_j\) and total weight \(H_j\).}
+\mathline{810}{p_{ji}=\frac{D_{ji}+\kappa_s\mu_i}{H_j+\kappa_s}\quad \text{\sz{13}\color{muted}Here \(\mu_i\) is the smoothed training rate for bit \(i\).}}
+\leftat{66}{854}{rust}{\sz{17}\(\displaystyle s_j=\log\alpha_j+\lambda\sum_i\big[z_{ti}\log p_{ji}+(1-z_{ti})\log(1-p_{ji})\big]\)}
+\foreach \state/\score/\colorcode [count=\j from 0] in {8/89.152/rust,13/89.591/rust,4/102.386/muted,5/102.711/muted}{
+  \ifnum\j<2 \fill[peach!40!white] (599,762+\j*27) rectangle (805,785+\j*27);\fi
+  \leftat{606}{774+\j*27}{\colorcode}{\medium\sz{14}State \state}
+  \rightat{797}{774+\j*27}{\colorcode}{\medium\sz{14}−\score}}
+\guide{877}
+
+\step{899}{rust}{Share the learning weight}{POSTERIOR WEIGHTS}
+\captionline{925}{Let \(S_k\) index the \(k\) highest scores. All other states get zero weight.}
+\mathline{964}{\color{rust}{r_j=\frac{\exp(s_j/\tau)}{\sum_{h\in S_k}\exp(s_h/\tau)}}\quad (j\in S_k),\qquad \sum_j r_j=1}
+\captionline{1006}{The default \(k=1\) gives MAP. Here \(k=32\) would use the full posterior.}
+\leftat{606}{930}{rust}{\medium\sz{14}State 8}
+\rightat{797}{930}{ink}{\medium\sz{14}State 13}
+\fill[orange] (606,945) rectangle ++(116.13,22);
+\fill[steel] (722.13,945) rectangle (797,967);
+\leftat{606}{985}{rust}{\heading\sz{20}60.8\%}
+\rightat{797}{985}{ink}{\heading\sz{20}39.2\%}
+\leftat{606}{1007}{muted}{\sz{12}All other states · 0\%}
+\guide{1021}
+
+\step{1043}{rust}{Write both memories}{UPDATED BELIEF}
+\captionline{1069}{Add fractional evidence to the transition counts and state statistics.}
+\leftat{66}{1100}{rust}{\sz{17}\(\displaystyle M_1(x_t)\gets \alpha+\eta r,\quad (D_j,H_j)\gets\rho^{r_j}(D_j,H_j)+\eta r_j(z_t,1)\)}
+\captionline{1131}{Resample \(b^+_t\) from the updated counts. Layer 2 learns once at this key.}
+\mathline{1163}{(C,N)_{b^+_t}\gets \rho(C,N)_{b^+_t}+\eta(z_t,1)}
+\bits{606}{1060}{orange}{3,4,15,21}
+\leftat{606}{1092}{muted}{\sz{13}Carry the word and belief}
+\leftat{606}{1111}{muted}{\sz{13}into the next prediction.}
+\leftat{606}{1146}{rust}{\sz{18}\(\displaystyle x_{t+1}=[z_t,b_t^+]\)}
+\draw[orange,line width=1.8pt,-{Stealth[length=6pt]}] (771,1150)--(781,1150) arc[start angle=-90,end angle=90,radius=7pt] --(770,1136);
+
+% Parameters are those used in the traced WikiText-2 run.
+\fill[ink] (0,1190) rectangle (830,1283);
+\leftat{34}{1212}{white}{\sz{12}\textcolor{mint}{\textbf{Forecast}}\quad \(p_s=4\) draws \enspace·\enspace \(\kappa_z=100\) \enspace·\enspace \(T=2\) word temperature \enspace·\enspace \(f_w\) training frequency \enspace·\enspace \(\xi=1\) prior weight}
+\leftat{34}{1237}{white}{\sz{12}\textcolor{peach}{\textbf{Learning}}\quad \(\kappa_s=5\) \enspace·\enspace \(\lambda=1\) likelihood weight \enspace·\enspace \(\tau=1\) state temperature \enspace·\enspace \(\eta=1\) step size \enspace·\enspace \(\rho=0.99\) retention}
+\leftat{34}{1262}{white}{\sz{12}\textcolor{steelLight}{\textbf{Example}}\quad WikiText-2 v1 \enspace·\enspace 1,000 training tokens \enspace·\enspace seed 42 \enspace·\enspace 32 states \enspace·\enspace initial \(\alpha_j=0.1\) \enspace·\enspace layer 2 radius 6}
+\end{scope}
+\end{tikzpicture}
+\end{document}
