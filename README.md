@@ -74,6 +74,19 @@ log probability and its surprise in nats (`step.score`). Use
 `exp(mean_surprise)` for perplexity. Each `predict` call samples a new hidden
 belief. Map absent tokens to `<unk>` before passing them to the model.
 
+#### Inspect a filtering iteration
+
+Open [the filter inspector](notebooks/l3mntp_filter.html) locally in a modern
+browser. It includes 32 recorded WikiText-2 words after 1,000 warm-up words.
+Use the arrow keys to change words and **1–5** to inspect context, sampled
+state probabilities, word scores, posterior assignment and memory updates.
+Select a state or bit to track it across words. Try iterations **1008** and
+**1009** to compare reads and writes to the same and different records.
+
+The [inspection notebook](notebooks/l3mntp_filter.ipynb) records custom runs.
+`capture(model, tokens)` calls `handle` once per token and advances the
+supplied model. Browsing or exporting a recorded step makes no further draws.
+
 #### Recent context in layer 1
 
 The [architecture diagram](figs/l3mntp_architecture.pdf) follows one
