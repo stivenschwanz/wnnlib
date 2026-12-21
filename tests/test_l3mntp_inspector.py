@@ -38,12 +38,12 @@ def build(tmp_path):
     path = tmp_path / "tiny.txt"
     path.write_text("the 1 1 0 0\na 1 0 1 0\nb 0 0 1 1\n<unk> 0 0 1 1\n")
 
-    def initialized(radius=8):
+    def initialized(radius=8, assignment="random_on_miss"):
         np.random.seed(42)
         model = L3MNTP(cs=6, ps=2, az=2, dz=4, top_k=2, kappa_z=2,
                       alpha_s=0.3, context_decay=0.8, forgetting_factor=0.95,
                       state_distance=5, observation_distance=radius, max_contexts=1,
-                      learn_initial_transition=False)
+                      learn_initial_transition=False, state_assignment=assignment)
         model.initialize(path)
         return model
 
@@ -51,13 +51,14 @@ def build(tmp_path):
 
 
 @pytest.mark.parametrize("radius", [0, 8])
-def test_matches_handle_and_preserves_random_stream(build, radius):
+@pytest.mark.parametrize("assignment", ["posterior", "random_on_miss"])
+def test_matches_handle_and_preserves_random_stream(build, radius, assignment):
     tokens = ["THE", "a", "b", "<unk>"] * 4
-    direct = build(radius)
+    direct = build(radius, assignment)
     expected = [direct.handle(word) for word in tokens]
     next_random = np.random.random(12)
 
-    traced = build(radius)
+    traced = build(radius, assignment)
     steps = capture(traced, iter(tokens), top_n=2)["steps"]
     np.testing.assert_array_equal(np.random.random(12), next_random)
     for i, (s, result) in enumerate(zip(steps, expected, strict=True)):
@@ -65,6 +66,13 @@ def test_matches_handle_and_preserves_random_stream(build, radius):
         assert s["predicted_word"] == result.predicted_word
         assert s["predicted_state"] == result.predicted_state
         assert s["assigned_state"] == result.assigned_state
+        assert s["assigned_states"] == list(result.assigned_states)
+        if assignment == "random_on_miss":
+            assert s["after"]["hidden_state"] == s["assigned_states"]
+            assert s["assigned_states"] == np.flatnonzero(s["write"]["draws"]).tolist()
+            assert (s["before"]["hidden_state"] == s["after"]["hidden_state"]) == (
+                result.predicted_id == result.observed_id
+            )
         assert s["log_probability"] == result.log_probability
         assert s["transition_learned"] == (i > 0)
         if i:
@@ -97,6 +105,19 @@ def test_matches_handle_and_preserves_random_stream(build, radius):
         assert steps[1]["read"]["counts"] == steps[0]["write"]["counts_after"]
         assert steps[1]["write"]["total_after"] == 1.95
         assert steps[1]["read"]["total"] == 1
+
+
+def test_capture_consumes_pending_prediction_once(build):
+    model = build()
+    model.handle("the")
+    predicted, _ = model.predict()
+    trace = capture(model, [predicted])
+    step, = trace["steps"]
+    assert trace["config"]["state_assignment"] == "random_on_miss"
+    assert step["read"]["total"] == 1
+    assert step["predicted_word"] == predicted
+    assert step["before"]["hidden_state"] == step["after"]["hidden_state"]
+    assert model.wnn_layer2.frequencies[0] == 3  # Two writes and one matched read.
 
 
 def test_snapshot_warm_start_tie_order_and_export(build):

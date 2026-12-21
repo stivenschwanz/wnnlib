@@ -311,17 +311,22 @@ function scores(s,b) {
 }
 
 function assignment(s,i,b) {
+  const random = cfg.state_assignment === "random_on_miss";
+  const changed = s.predicted_id !== s.observed_id;
   const leaders = topIndices(s.responsibilities).filter(j=>s.responsibilities[j]>0);
   const rows = leaders.map(j => `<tr class="${j===i?"selected":""}"><td>${pick(j)}</td>
     ${bar(s.responsibilities[j],"amber")}<td>${pct(s.responsibilities[j])}</td>
     <td>${num(s.alpha_before[j])}</td><td>${num(s.alpha_after[j])}</td></tr>`);
   const r = s.responsibilities[i], counts = s.state_counts[i];
   $("detail").innerHTML = `<section>
-    <h2>Posterior assignment</h2><p>Retain the top ${cfg.top_k} by log prior plus weighted bit log likelihood. Temperature ${cfg.state_temperature}.</p>
+    ${random ? `<h2>${changed ? "Miss · New random state" : "Hit · State retained"}</h2>
+      <p>${cfg.ps} of ${fmt(cfg.cs)} positions share the learning weight equally.</p>
+      ${positions("Before",s.before.hidden_state)}${positions("After",s.after.hidden_state)}` :
+      `<h2>Posterior assignment</h2><p>Retain the top ${cfg.top_k} by log prior plus weighted bit log likelihood. Temperature ${cfg.state_temperature}.</p>`}
     ${table(["State","","Weight r","α before","α after"],rows)}
     <p>Transition learning ${s.transition_learned?"enabled":"skipped for the initial word"} · Learning rate ${cfg.learning_rate}</p>
-    <div class="row between">${indexField("State",cfg.cs,i)}${follow("State","Follow highest r")}</div>
-    ${facts([["Forecast π",pct(s.pi[i])],["Posterior weight r",pct(r)],
+    <div class="row between">${indexField("State",cfg.cs,i)}${follow("State",random?"Follow first active bit":"Follow highest r")}</div>
+    ${facts([["Forecast π",pct(s.pi[i])],["Learning weight r",pct(r)],
       ["Added weight",num(r*cfg.learning_rate,8)],["Retention",num(cfg.forgetting_factor**r,8)],
       ["Dirichlet α",num(s.alpha_before[i],6)+" → "+num(s.alpha_after[i],6)],
       ["State total",num(s.totals_before[i],6)+" → "+num(s.totals_after[i],6)]])}
@@ -367,11 +372,13 @@ function memory(s,b) {
   const common = read.key.filter(k=>write.key.includes(k)).length;
   const distance = e => e.distance === null ? "Empty" : e.distance;
   $("detail").innerHTML = `<section>
-    <h2>Layer 2 belief keys</h2><p>Prediction and learning use separate samples. Each is matched against stored records.</p>
+    <h2>Layer 2 belief keys</h2><p>${cfg.state_assignment==="random_on_miss" ?
+      "The read key is sampled. The write key encodes the assigned hidden state." :
+      "Prediction and learning use separate samples. Each is matched against stored records."}</p>
     ${canvas("key","Comparison of read and write belief keys")}
     ${legend([["teal","Read only"],["amber","Write only"],["blue","Both · "+common],["track","Neither"]])}
     <div class="row between">${indexField("Position",cfg.cs+cfg.ps,keyPosition)}<code id="encoding"></code></div>
-    ${facts([["Distance between samples",2*(cfg.ps-common)+" bits"],["Match threshold",cfg.observation_distance+" bits"]])}
+    ${facts([["Distance between keys",2*(cfg.ps-common)+" bits"],["Match threshold",cfg.observation_distance+" bits"]])}
     ${positions("Read key",read.key)}${positions("Write key",write.key)}
   </section><section>
     <h2>Observation memory</h2><p>${read.index === null ? "The forecast used the prior." :
@@ -403,7 +410,8 @@ function showStage() {
   const b = bit ?? s.observed_bits[0];
   const i = state ?? (stage===3 ? s.assigned_state : s.predicted_state);
   const values = [s.before.symbol.length+" active bits","State "+s.predicted_state,
-    "Rank "+fmt(s.scores.find(w=>w.id===s.observed_id).rank),"State "+s.assigned_state,
+    "Rank "+fmt(s.scores.find(w=>w.id===s.observed_id).rank),
+    cfg.state_assignment==="random_on_miss" ? (s.predicted_id===s.observed_id?"State retained":"New random state") : "State "+s.assigned_state,
     slot(s.read)+" → "+slot(s.write)];
   Array.from(nav.children).forEach((btn,j)=>{
     btn.setAttribute("aria-pressed",j===stage);
@@ -445,7 +453,7 @@ function move(index) {
 }
 function start(run) {
   ({steps,config:cfg,label} = run);
-  $("source").textContent = label;
+  $("source").textContent = label+" · "+(cfg.state_assignment==="random_on_miss"?"Random on miss":"Posterior assignment");
   $("dimensions").textContent = `${fmt(cfg.cs)} states · ${cfg.ps} draws · ${fmt(cfg.vocabulary)} words`;
   stages.forEach((title,i)=>{
     const button = document.createElement("button");

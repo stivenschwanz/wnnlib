@@ -59,38 +59,64 @@ from wnnlib.codecs.SBWE import SBWE
 
 codec = SBWE()
 codec.load("data/glove_sparse_6B_1024d.txt", binary=True)
-model = L3MNTP(cs=32, ps=4, az=51, dz=1024,
-               sub_seq_len=4, context_decay=0.8, symbol_bits=51)
+model = L3MNTP(context_decay=0.8)
 model.initialize(codec)
 model.learn("the")
 step = model.handle("river")
 print(step.predicted_word, step.log_probability, step.assigned_state)
+print(step.assigned_states)  # All 16 active positions.
 next_word, probability = model.predict()
 ```
 
-`learn` warms up without scoring the vocabulary. `handle` scores the supplied
+`learn` warms up the model without returning a score. `handle` scores the supplied
 word before updating the model. Its result contains the observed word's natural
 log probability and its surprise in nats (`step.score`). Use
-`exp(mean_surprise)` for perplexity. Each `predict` call samples a new hidden
-belief. Map absent tokens to `<unk>` before passing them to the model.
+`exp(mean_surprise)` for perplexity. Map absent tokens to `<unk>` before
+passing them to the model.
+
+#### Random hidden states
+
+By default, `initialize()` draws a Boolean `model.hidden_state` with 16
+distinct active positions out of 1,024. Set `ps` and `cs` to change these
+sizes. Seed NumPy before initialization to reproduce the draws. The model
+uses a separate random stream for these masks.
+
+The model compares the top predicted vocabulary ID to the observed ID
+before learning. A hit keeps the mask. A miss draws a different mask,
+independently of the observed embedding. Both `learn()` and `handle()`
+score the vocabulary for this comparison. Repeated calls to `predict()`
+reuse the same pending forecast until the next word is processed.
+
+Each active position receives `1 / ps` of the learning weight. Layer 1
+learns the transition from the previous context and belief. Layer 2
+learns the observed embedding at the key encoding the assigned mask.
+The key has `cs + ps` bits (1,040 by default) because it includes one
+zero separator per category. The read key still comes from the sampled
+forecast. Use `step.assigned_states` for the full set of active indices.
+The scalar `step.assigned_state` gives the first maximum weight, which
+can be shared by different masks.
 
 #### Inspect a filtering iteration
 
 Open [the filter inspector](notebooks/l3mntp_filter.html) locally in a modern
-browser. It includes 32 recorded WikiText-2 words after 1,000 warm-up words.
+browser. It includes 32 recorded WikiText-2 words after 1,000 warm-up words
+using the earlier posterior assignment.
 Use the arrow keys to change words and **1–5** to inspect context, sampled
 state probabilities, word scores, posterior assignment and memory updates.
 Select a state or bit to track it across words. Try iterations **1008** and
 **1009** to compare reads and writes to the same and different records.
 
-The [inspection notebook](notebooks/l3mntp_filter.ipynb) records custom runs.
+The [inspection notebook](notebooks/l3mntp_filter.ipynb) records new runs
+with random assignment. The Assignment view shows the mask before and
+after each prediction.
 `capture(model, tokens)` calls `handle` once per token and advances the
 supplied model. Browsing or exporting a recorded step makes no further draws.
 
 #### Recent context in layer 1
 
 The [architecture diagram](figs/l3mntp_architecture.pdf) follows one
-prediction through both memories. After learning word $t$, layer 1 uses
+posterior-mode prediction through both memories. In both modes, after
+learning word $t$, layer 1 uses
 the last $m = \min(t, \texttt{sub\_seq\_len})$ embeddings to form the
 next context. With $\gamma$ set by `context_decay`, bit $i$ has frequency
 
@@ -115,7 +141,7 @@ discounts stored evidence when a memory is updated.
 By default layer 1 stores a transition from the empty word history to
 the first token. Set `learn_initial_transition=False` to start storing
 transitions at the second token. The first token still updates the state
-counts, sampled belief, observation memory and word history. This option
+counts, assigned belief, observation memory and word history. This option
 matters at large Hamming radii. Every subsequent key is within
 `symbol_bits + 2 * ps` bits of the initial key. After each forecast,
 `model.recalled_state_weights` shows the evidence above the prior for
@@ -123,7 +149,9 @@ each state, measured before the current token is learned.
 
 #### Posterior state assignment
 
-L3MNTP keeps the Dirichlet state layer and learns per-context Beta–Bernoulli
+Use `state_assignment="posterior"` to reproduce the earlier WikiText-2 experiments.
+In this mode, `learn()` skips vocabulary scoring and each `predict()` samples
+a new forecast. L3MNTP keeps the Dirichlet state layer and learns per-context Beta–Bernoulli
 bit counts. The decoder normalizes embedding likelihoods over SBWE rows.
 After scoring each word, the model ranks states by the log transition
 prior plus `likelihood_weight` times the embedding log likelihood under

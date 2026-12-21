@@ -12,7 +12,8 @@ import numpy as np
 
 def _context(model):
     ids = [i for i in model.curr_sub_seq if i is not None]
-    return dict(words=[model.words[i] for i in ids], ids=ids,
+    state = None if model.hidden_state is None else np.flatnonzero(model.hidden_state).tolist()
+    return dict(words=[model.words[i] for i in ids], ids=ids, hidden_state=state,
                 frequencies=model.context_frequencies.tolist(),
                 symbol=np.flatnonzero(model.context_symbol).tolist(),
                 belief=np.flatnonzero(model.bs_n_n_1).tolist())
@@ -66,6 +67,11 @@ def _step(model, word, top_n):
     assign = model.state_responsibilities
     lookups = []
     step = dict(input=word, before=_context(model), totals_before=model.state_totals.tolist())
+    if model._pending_forecast is not None:
+        # predict() already performed this read. Inspect its key without
+        # recalling again or incrementing the record's access frequency.
+        _, key = model._pending_forecast
+        lookups.append(_lookup(memory, key, match(key), writing=False))
 
     def observe_match(key):
         index = match(key)
@@ -93,7 +99,8 @@ def _step(model, word, top_n):
                  counts_after=memory.counts[write["index"]].tolist(), size_after=memory.size)
     for state, rows in step["state_counts"].items():
         rows["after"] = model.state_counts[int(state)].tolist()
-    step.update(asdict(result), iteration=model.n_1, observed_word=model.words[result.observed_id],
+    step.update(asdict(result), assigned_states=list(result.assigned_states),
+                iteration=model.n_1, observed_word=model.words[result.observed_id],
                 observed_bits=np.flatnonzero(model.z_n).tolist(),
                 transition_learned=bool(model.learn_initial_transition or model.n_1 > 1),
                 alpha_after=step["alpha_after"].tolist(), pi=model.pis_n_1_n.tolist(),
@@ -125,7 +132,8 @@ def capture(model, tokens, *, top_n=8, label="Token stream"):
             "learning_rate", "forgetting_factor", "top_k", "temperature", "state_temperature",
             "prior_weight", "likelihood_weight", "max_contexts", "learn_initial_transition")
     config = {name: getattr(model, name) for name in keys}
-    config.update(alpha_s=float(model.alpha_s_0[0]), vocabulary=len(model.words))
+    config.update(alpha_s=float(model.alpha_s_0[0]), vocabulary=len(model.words),
+                  state_assignment=model.state_assignment)
     steps = [_step(model, token, top_n) for token in tokens]
     if not steps:
         raise ValueError("Supply at least one token.")

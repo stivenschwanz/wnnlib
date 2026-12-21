@@ -13,7 +13,11 @@ from wnnlib.vgram.VGRAMCountMemory import VGRAMCountMemory
 
 @dataclass(frozen=True)
 class TokenResult:
-    """One online step. predicted_state precedes observation, assigned_state uses it."""
+    """One online step. assigned_state is the first maximum of the learning weights.
+
+    For a sparse random state this is the lowest active index. Inspect all
+    assigned_states to distinguish patterns that share their lowest index.
+    """
 
     predicted_word: str
     predicted_id: int
@@ -22,6 +26,7 @@ class TokenResult:
     log_probability: float
     anomaly: bool
     assigned_state: int
+    assigned_states: tuple[int, ...] = ()
 
     @property
     def score(self):
@@ -43,12 +48,17 @@ class L3MNTP:
     retrieved from layer 2 is recalled_context_weight. These values are
     measured before learning and are zero on a miss.
 
-    After scoring a word, distribute its weight across the top_k states
-    by posterior probability. The default top_k=1 gives maximum a
-    posteriori (MAP) assignment. The transition prior comes from the same
-    layer 1 recall used for prediction. Each state has its own Beta–Bernoulli
-    statistics, separate from layer 2's belief keys. After learn() or
-    handle(), responsibilities holds the last assignment in state order.
+    By default, hidden_state is a Boolean mask with ps distinct active
+    positions among cs. Draw it uniformly at initialization and replace it
+    only when the top predicted word ID differs from the observed ID. The
+    observation determines whether to redraw, never which bits to activate.
+    Split the learning weight equally across the active positions. The
+    separate cs + ps bit belief encodes these counts for the two memories.
+
+    With state_assignment="posterior", distribute learning weight across
+    the top_k states using their transition prior and Beta–Bernoulli
+    observation likelihoods. In both modes, responsibilities holds the
+    last assignment in state order after learn() or handle().
 
     For the next forecast, context_frequencies holds the exponentially
     weighted bit frequencies and context_symbol holds the selected bits.
@@ -69,18 +79,24 @@ class L3MNTP:
     the same name.
     """
 
-    def __init__(self, cs=128, ps=4, alpha_s=1.0, az=51, dz=1024, *,
+    def __init__(self, cs=1024, ps=16, alpha_s=1.0, az=51, dz=1024, *,
                  kappa_z=100.0, state_distance=4, observation_distance=2,
                  max_contexts=4096, learning_rate=1.0, sub_seq_len=4,
                  forgetting_factor=1.0, temperature=1.0,
                  prior_weight=0.0, surprise_threshold=np.inf, likelihood_weight=1.0,
                  kappa_state=None, top_k=1, state_temperature=1.0,
-                 context_decay=0.0, symbol_bits=None, learn_initial_transition=True):
+                 context_decay=0.0, symbol_bits=None, learn_initial_transition=True,
+                 state_assignment="random_on_miss"):
         """Configure the model. Call initialize() before processing words.
 
         Args:
             cs: Number of state categories, greater than ps.
-            ps: Number of categorical draws and active bits in the cs + ps bit state belief.
+            ps: Number of active hidden bits in random mode and number of
+                categorical draws in a forecast belief.
+            state_assignment: "random_on_miss" keeps a uniform ps-of-cs mask
+                until a wrong word prediction. "posterior" enables the
+                observation-conditioned top_k assignment. likelihood_weight,
+                kappa_state, top_k and state_temperature govern only that mode.
             alpha_s: Positive initial Dirichlet count per state.
             az: Required number of active bits in every vocabulary row.
             dz: Embedding width, greater than az.
@@ -119,8 +135,11 @@ class L3MNTP:
                 before softmax. One preserves posterior ratios. Higher
                 values spread learning more evenly across retained states.
         """
-        if not cs > ps > 0:
-            raise ValueError("Require cs > ps > 0.")
+        if state_assignment not in ("random_on_miss", "posterior"):
+            raise ValueError("state_assignment must be 'random_on_miss' or 'posterior'.")
+        if (any(isinstance(n, bool) or not isinstance(n, (int, np.integer)) for n in (cs, ps))
+                or not cs > ps > 0):
+            raise ValueError("Require integer dimensions cs > ps > 0.")
         if not isinstance(learn_initial_transition, (bool, np.bool_)):
             raise ValueError("learn_initial_transition must be a boolean.")
         if (isinstance(sub_seq_len, bool) or not isinstance(sub_seq_len, (int, np.integer))
@@ -157,6 +176,7 @@ class L3MNTP:
         if not np.isfinite(likelihood_weight) or likelihood_weight < 0:
             raise ValueError("likelihood_weight must be finite and nonnegative.")
 
+        self.state_assignment = state_assignment
         self.kappa_state = kappa_state
         self.likelihood_weight = likelihood_weight
         self.top_k = top_k
@@ -189,9 +209,10 @@ class L3MNTP:
         Defaults to the repository's GloVe file. Validation and CSR indexing
         cover every word, including those absent from the training stream.
         Reuse the loaded codec across runs. Optional training-only word_counts
-        set the prior bit frequencies for state assignment. Without counts each
-        bit starts at az / dz. Positive prior_weight also uses the counts for
-        lexical scoring and requires them. Never include evaluation counts.
+        set the prior bit frequencies for posterior assignment. Positive
+        prior_weight also uses the counts for lexical scoring and requires
+        them. Never include evaluation counts. Seed NumPy before initialize()
+        to reproduce the sequence of random hidden states.
         """
         if isinstance(embeddings, SBWE):
             codec = embeddings
@@ -245,18 +266,43 @@ class L3MNTP:
         self.state_beta_0 = self.kappa_state * (1 - rates)
         self.j_n_1 = None
         self.responsibilities = None
-        # Randomize only the order of exact ties at the soft cutoff.
-        # Keep repeated queries deterministic and the MAP RNG stream intact.
-        self._tie_priority = np.random.permutation(self.cs) if 1 < self.top_k < self.cs else None
-        prior = self.alpha_s_0.copy()
-        prior[0] += self.learning_rate
-        self.bs_n_n_1, _, _ = BitUtils.belief(self.cs, self.ps, prior)
+        self.hidden_state = None
+        self._pending_forecast = None
+        self._tie_priority = None
+        if self.state_assignment == "random_on_miss":
+            # Keep assignments independent of belief sampling and VGRAM tie breaks.
+            self._state_rng = np.random.default_rng(np.random.randint(2**32, dtype=np.uint32))
+            self.hidden_state = self._draw_hidden_state()
+            self.bs_n_n_1 = self._encode_hidden_state()
+            self.j_n_1 = int(self.hidden_state.argmax())
+        else:
+            if 1 < self.top_k < self.cs:
+                self._tie_priority = np.random.permutation(self.cs)
+            prior = self.alpha_s_0.copy()
+            prior[0] += self.learning_rate
+            self.bs_n_n_1, _, _ = BitUtils.belief(self.cs, self.ps, prior)
         self.pis_n_1_n = None
         self.recalled_state_weights = None
         self.recalled_state_weight = None
         self.recalled_context_weight = None
         self.bit_probabilities = None
         self.log_word_probabilities = None
+
+    def _draw_hidden_state(self):
+        """Sample a uniform fixed-size subset excluding the current mask."""
+        while True:
+            mask = np.zeros(self.cs, dtype=bool)
+            mask[self._state_rng.choice(self.cs, self.ps, replace=False)] = True
+            if self.hidden_state is None or not np.array_equal(mask, self.hidden_state):
+                mask.flags.writeable = False
+                return mask
+
+    def _encode_hidden_state(self):
+        """Encode one draw per active state in BitUtils.belief separator format."""
+        belief = np.zeros(self.cs + self.ps, dtype=bool)
+        # Active category j follows j zero separators and all earlier active bits.
+        belief[np.flatnonzero(self.hidden_state) + np.arange(self.ps)] = True
+        return belief
 
     def _check_vocabulary(self):
         if self.codec is None or self.codec.words is not self.words:
@@ -316,6 +362,8 @@ class L3MNTP:
 
     def _forecast(self, *, score_words):
         """Return the recalled state counts used for this forecast and update."""
+        if self._pending_forecast is not None:
+            return self._pending_forecast[0]
         alpha_s = self.wnn_layer1.recall(self._state_input())[0]
         self.recalled_state_weights = alpha_s - self.alpha_s_0
         self.recalled_state_weight = float(self.recalled_state_weights.sum())
@@ -331,14 +379,16 @@ class L3MNTP:
                 np.log(alpha_z) - np.log(beta_z),
                 temperature=self.temperature, log_prior=self.log_prior,
             )
+            if self.state_assignment == "random_on_miss":
+                self._pending_forecast = (alpha_s, belief)
         return alpha_s
 
     def predict(self):
         """Return (word, probability) for the highest-scoring vocabulary row.
 
-        Each call samples a fresh hidden belief without advancing the stream.
-        log_word_probabilities holds normalized log probabilities in words
-        order. Use handle() alone when evaluating the next observation.
+        Random-on-miss mode reuses this forecast until handle() or learn()
+        consumes it. Posterior mode samples a fresh belief on each call.
+        Neither advances the stream or changes the assigned hidden state.
         """
         self._check_vocabulary()
         self._forecast(score_words=True)
@@ -352,14 +402,19 @@ class L3MNTP:
     def state_responsibilities(self, vector, alpha_s):
         """Return a normalized vector of length cs without learning.
 
-        vector is the observed embedding. alpha_s contains the positive
-        layer 1 Dirichlet counts recalled before observing the word. For
+        Random-on-miss mode returns equal weights on the current mask,
+        independently of vector and alpha_s. Only consuming a token can
+        change the mask. In posterior mode, vector is the observed
+        embedding and alpha_s contains the layer 1 Dirichlet counts
+        recalled before observing the word. For
         each state, combine the log prior with the weighted sum of log
         predictive probabilities for both active and inactive bits.
         Only the top_k states receive weight. MAP ties select the lowest
         index. For a soft cutoff, initialize() randomizes tie priority once.
         """
         self._check_vocabulary()
+        if self.state_assignment == "random_on_miss":
+            return self.hidden_state / self.ps
         vector = np.asarray(vector)
         alpha_s = np.asarray(alpha_s, dtype=float)
         if vector.shape != (self.dz,) or not np.all((vector == 0) | (vector == 1)):
@@ -390,8 +445,12 @@ class L3MNTP:
             weights = np.exp((scores - scores.max()) / self.state_temperature)
         return weights / weights.sum()
 
-    def _update(self, vector, word_id, alpha_s):
+    def _update(self, vector, word_id, alpha_s, predicted_id):
         """Share one observation across states, then update one belief context."""
+        if self.state_assignment == "random_on_miss":
+            self._pending_forecast = None
+            if predicted_id != word_id:
+                self.hidden_state = self._draw_hidden_state()
         self.responsibilities = self.state_responsibilities(vector, alpha_s)
         self.j_n_1 = int(self.responsibilities.argmax())
         active = np.flatnonzero(vector)
@@ -406,21 +465,29 @@ class L3MNTP:
 
         alpha_s += weights
         if self.learn_initial_transition or self.n_1 > 0:
+            # The transition starts at the previous belief, even on a miss.
             self.wnn_layer1.learn(self._state_input(), alpha_s)
-        self.bs_n_n_1, _, _ = BitUtils.belief(self.cs, self.ps, alpha_s)
+        if self.state_assignment == "posterior":
+            self.bs_n_n_1, _, _ = BitUtils.belief(self.cs, self.ps, alpha_s)
+        elif predicted_id != word_id:
+            self.bs_n_n_1 = self._encode_hidden_state()
         self.wnn_layer2.update(self.bs_n_n_1, active, self.learning_rate)
         self._advance_context(vector, word_id)
         self.n_1 += 1
 
     def learn(self, word):
-        """Warm up on one word without the cost of vocabulary scoring.
+        """Warm up on one word, discarding the word distribution.
 
-        Preserve the same belief sampling and recall frequencies as handle().
-        No word distribution is available for this step.
+        Random-on-miss requires the same top prediction as handle().
+        Posterior mode can skip vocabulary scoring entirely.
         """
+        if self.state_assignment == "random_on_miss":
+            self.handle(word)
+            self.log_word_probabilities = None
+            return
         vector, word_id = self.encode(word)
         alpha_s = self._forecast(score_words=False)
-        self._update(vector, word_id, alpha_s)
+        self._update(vector, word_id, alpha_s, predicted_id=None)
 
     def handle(self, word):
         """Score one incoming token before learning it and return a TokenResult.
@@ -433,11 +500,12 @@ class L3MNTP:
         predicted = int(self.log_word_probabilities.argmax())
         predicted_state = int(self.pis_n_1_n.argmax())
         log_probability = float(self.log_word_probabilities[observed])
-        self._update(vector, observed, alpha_s)
+        self._update(vector, observed, alpha_s, predicted)
         return TokenResult(
             predicted_word=self.words[predicted], predicted_id=predicted,
             observed_id=observed, predicted_state=predicted_state, assigned_state=self.j_n_1,
             log_probability=log_probability, anomaly=-log_probability > self.surprise_threshold,
+            assigned_states=tuple(np.flatnonzero(self.responsibilities).tolist()),
         )
 
     def memory_size(self):

@@ -3,6 +3,7 @@ import pytest
 
 from wnnlib.algos.L3MNTP import L3MNTP
 from wnnlib.codecs.SBWE import SBWE
+from wnnlib.utils.BitUtils import BitUtils
 
 
 @pytest.fixture
@@ -14,7 +15,104 @@ def embeddings(tmp_path):
 
 def predictor(**kwargs):
     # A radius equal to the belief width forces one context for analytic tests.
-    return L3MNTP(cs=6, ps=2, az=2, dz=4, observation_distance=8, **kwargs)
+    return L3MNTP(cs=6, ps=2, az=2, dz=4, observation_distance=8,
+                   state_assignment="posterior", **kwargs)
+
+
+def test_default_random_state_is_16_of_1024_and_drives_both_layers(embeddings):
+    np.random.seed(42)
+    model = L3MNTP(az=2, dz=4)
+    model.initialize(embeddings)
+    first = model.hidden_state
+    assert first.shape == (1024,) and first.dtype == bool and first.sum() == 16
+    assert not first.flags.writeable
+    before = model._state_input()
+    np.testing.assert_array_equal(BitUtils.unbelief(1024, 16, model.bs_n_n_1), first / 16)
+    # Empty memory gives a four-way tie, broken in vocabulary order.
+    result = model.handle("two")
+    assert result.predicted_word == "one"
+    assert not np.array_equal(first, model.hidden_state)
+    assert model.hidden_state.sum() == 16
+    assert result.assigned_states == tuple(np.flatnonzero(model.hidden_state))
+    np.testing.assert_array_equal(model.responsibilities, model.hidden_state / 16)
+    np.testing.assert_array_equal(model.state_totals, model.responsibilities)
+    np.testing.assert_array_equal(BitUtils.unbelief(1024, 16, model.bs_n_n_1), model.responsibilities)
+    np.testing.assert_array_equal(model.wnn_layer2.patterns[0], model.bs_n_n_1)
+    for j in result.assigned_states:
+        node = model.wnn_layer1.nodes[0, j]
+        np.testing.assert_array_equal(node.input_patterns[0], before)
+        assert node.output_values[0] == model.alpha_s_0[j] + 1 / 16
+
+
+def test_random_state_changes_only_on_word_id_misses(embeddings):
+    np.random.seed(31)
+    model = L3MNTP(cs=8, ps=3, az=2, dz=4, observation_distance=11, prior_weight=1)
+    model.initialize(embeddings, word_counts={"<unk>": 100})
+    for word in ["<unk>", "three", "three", "<unk>"]:
+        before = model.hidden_state
+        previous_key = model.bs_n_n_1.copy()
+        prediction = model.predict()
+        assert prediction[0] == "<unk>"  # Same SBWE code as "three".
+        assert model.predict() == prediction
+        assert model.hidden_state is before
+        result = model.handle(word)
+        assert prediction[0] == result.predicted_word
+        assert model.hidden_state.sum() == 3
+        miss = word != prediction[0]
+        assert np.array_equal(model.hidden_state, before) != miss
+        assert np.array_equal(model.bs_n_n_1, previous_key) != miss
+    # One read per token except the first (empty), and one write per token.
+    assert model.wnn_layer2.frequencies[0] == 7
+
+
+def test_random_assignments_are_independent_of_observations(embeddings):
+    def run(seed, missed_word, counts):
+        np.random.seed(seed)
+        model = L3MNTP(cs=32, ps=4, az=2, dz=4, observation_distance=36,
+                       context_decay=0.8, prior_weight=1)
+        model.initialize(embeddings, word_counts=counts)
+        states = [model.hidden_state]
+        for _ in range(5):
+            assert model.handle(missed_word).predicted_word == "one"
+            states.append(model.hidden_state)
+        return np.array(states)
+
+    a = run(17, "two", {"one": 100000})
+    b = run(17, "three", {"one": 100000, "two": 1})
+    np.testing.assert_array_equal(a, b)
+    assert np.all(a.sum(axis=1) == 4)
+    assert np.all(np.any(a[1:] != a[:-1], axis=1))
+    assert not np.array_equal(a[0], run(18, "two", {"one": 100000})[0])
+
+
+def test_miss_always_changes_mask_even_with_two_possible_states(embeddings):
+    model = L3MNTP(cs=2, ps=1, az=2, dz=4, observation_distance=3)
+    model.initialize(embeddings)
+    for _ in range(12):
+        before = model.hidden_state
+        predicted, _ = model.predict()
+        model.learn("two" if predicted == "one" else "one")
+        np.testing.assert_array_equal(model.hidden_state, ~before)
+
+
+def test_hits_and_rejected_words_do_not_consume_random_assignments(embeddings):
+    model = L3MNTP(cs=32, ps=4, az=2, dz=4, observation_distance=36)
+    np.random.seed(12)
+    model.initialize(embeddings)
+    initial = model.hidden_state
+    model.handle("three")  # First prediction is "one".
+    replacement = model.hidden_state
+    model.predict()
+
+    np.random.seed(12)
+    model.initialize(embeddings)
+    assert model.predict()[0] == "one"
+    with pytest.raises(ValueError, match="absent"):
+        model.handle("absent")
+    model.learn("ONE")
+    np.testing.assert_array_equal(model.hidden_state, initial)
+    model.handle("three")
+    np.testing.assert_array_equal(model.hidden_state, replacement)
 
 
 def test_forecast_precedes_learning_and_generalizes(embeddings):
@@ -149,12 +247,14 @@ def test_reload_and_invalid_inputs(embeddings):
         predictor(prior_weight=1).initialize(codec)
 
 
+@pytest.mark.parametrize("assignment", ["posterior", "random_on_miss"])
 @pytest.mark.parametrize("top_k,decay", [(1, 0), (3, 0.8), (8, 1)])
-def test_learn_reproduces_scored_history(embeddings, top_k, decay):
+def test_learn_reproduces_scored_history(embeddings, top_k, decay, assignment):
     def run(score):
         np.random.seed(42)
         model = L3MNTP(cs=8, ps=3, az=2, dz=4, forgetting_factor=0.8,
-                       observation_distance=0, top_k=top_k, context_decay=decay)
+                       observation_distance=0, top_k=top_k, context_decay=decay,
+                       state_assignment=assignment)
         model.initialize(embeddings)
         for word in ["one", "two", "one", "three", "one", "one"]:
             if score:
@@ -402,7 +502,9 @@ def test_cold_softmax_is_finite_for_extreme_prior_ratios(embeddings):
     {"forgetting_factor": 1.1}, {"prior_weight": -1}, {"max_contexts": 0},
     {"likelihood_weight": -1}, {"likelihood_weight": np.inf}, {"likelihood_weight": np.nan},
     {"kappa_state": 0}, {"kappa_state": np.inf},
-    {"top_k": 0}, {"top_k": 129}, {"top_k": 2.5}, {"top_k": True},
+    {"top_k": 0}, {"top_k": 1025}, {"top_k": 2.5}, {"top_k": True},
+    {"state_assignment": "invalid"},
+    {"cs": 16}, {"ps": True}, {"ps": 1.5},
     {"state_temperature": 0}, {"state_temperature": np.nan}, {"state_temperature": np.inf},
     {"sub_seq_len": 0}, {"sub_seq_len": 2.5}, {"sub_seq_len": True},
     {"context_decay": -0.1}, {"context_decay": 1.1}, {"context_decay": np.nan},
